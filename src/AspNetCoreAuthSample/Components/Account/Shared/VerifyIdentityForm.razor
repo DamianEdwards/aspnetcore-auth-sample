@@ -1,0 +1,74 @@
+@using System.ComponentModel.DataAnnotations
+
+<p>@Description</p>
+<EditForm Model="Input" FormName="step-up" OnValidSubmit="SubmitAsync" method="post">
+    <DataAnnotationsValidator />
+    <ValidationSummary class="text-danger" />
+    @if (AskForPassword)
+    {
+        <div class="mb-3">
+            <label for="step-up-password" class="form-label">Current password</label>
+            <input id="step-up-password" name="Input.Password" type="password" autocomplete="current-password" class="form-control" required />
+        </div>
+    }
+    @if (AskForAuthenticatorCode)
+    {
+        <div class="mb-3">
+            <label for="step-up-code" class="form-label">Authenticator code</label>
+            <input id="step-up-code" name="Input.Code" inputmode="numeric" autocomplete="one-time-code" class="form-control" required />
+        </div>
+    }
+    @if (AskForPassword || AskForAuthenticatorCode)
+    {
+        <button type="submit" class="btn btn-primary">Verify</button>
+    }
+    @if (OfferPasskey)
+    {
+        <PasskeySubmit Operation="PasskeyOperation.VerifyCredentials" Name="Input.Passkey" class="btn btn-outline-primary">Verify with a passkey</PasskeySubmit>
+    }
+</EditForm>
+@AlternativeMethod
+
+@code {
+    [Parameter, EditorRequired]
+    public string Description { get; set; } = "";
+
+    [Parameter]
+    public bool AskForPassword { get; set; }
+
+    [Parameter]
+    public bool AskForAuthenticatorCode { get; set; }
+
+    [Parameter]
+    public bool OfferPasskey { get; set; }
+
+    [Parameter]
+    public RenderFragment? AlternativeMethod { get; set; }
+
+    [Parameter, EditorRequired]
+    public EventCallback<VerificationInput> OnVerify { get; set; }
+
+    [SupplyParameterFromForm(FormName = "step-up")]
+    private VerificationInput Input { get; set; } = default!;
+
+    protected override void OnParametersSet() => Input ??= new();
+
+    private Task SubmitAsync() => OnVerify.InvokeAsync(Input);
+
+    public sealed class VerificationInput
+    {
+        public string? Password { get; set; }
+
+        [StringLength(32)]
+        public string? Code { get; set; }
+
+        public PasskeyVerificationInput? Passkey { get; set; }
+    }
+
+    public sealed class PasskeyVerificationInput
+    {
+        public Guid? ChallengeId { get; set; }
+        public string? CredentialJson { get; set; }
+        public string? Error { get; set; }
+    }
+}

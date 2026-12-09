@@ -23,6 +23,7 @@ builder.Services.AddAuthentication(options =>
     })
     .AddIdentityCookies();
 builder.Services.AddStepUpAuthentication();
+builder.Services.AddSingleton<StepUpChallengeUrl>(AccountStepUpChallenge.BuildUrl);
 
 builder.Services.AddDbContext<ApplicationDbContext>((services, options) =>
     options.UseSqlite(services.GetRequiredService<IConfiguration>().GetConnectionString("DefaultConnection") ??

@@ -187,7 +187,9 @@ internal sealed class StepUpAuthorizationHandler(StepUpGrants grants)
     }
 }
 
-internal sealed class StepUpAuthorizationResultHandler : IAuthorizationMiddlewareResultHandler
+internal delegate string StepUpChallengeUrl(HttpContext context, StepUpPurpose purpose);
+
+internal sealed class StepUpAuthorizationResultHandler(StepUpChallengeUrl challengeUrl) : IAuthorizationMiddlewareResultHandler
 {
     private readonly AuthorizationMiddlewareResultHandler fallback = new();
 
@@ -199,24 +201,7 @@ internal sealed class StepUpAuthorizationResultHandler : IAuthorizationMiddlewar
         {
             if (HttpMethods.IsGet(context.Request.Method))
             {
-                var purpose = requirement.Purpose switch
-                {
-                    StepUpPurpose.MfaManagement => "mfa-management",
-                    StepUpPurpose.PasswordChange => "password-change",
-                    StepUpPurpose.RecentSignIns => "recent-sign-ins",
-                    StepUpPurpose.Credentials => "credentials",
-                    _ => throw new InvalidOperationException("Unknown step-up purpose.")
-                };
-                var destination = requirement.Purpose == StepUpPurpose.Credentials
-                    ? context.Request.Path.Value?.ToUpperInvariant() switch
-                    {
-                        "/ACCOUNT/MANAGE/EMAIL" => "?destination=email",
-                        "/ACCOUNT/MANAGE/EXTERNALLOGINS" => "?destination=external",
-                        "/ACCOUNT/MANAGE/SETPASSWORD" => "?destination=set-password",
-                        _ => ""
-                    }
-                    : "";
-                context.Response.Redirect($"{context.Request.PathBase}/Account/Manage/StepUp/{purpose}{destination}");
+                context.Response.Redirect(challengeUrl(context, requirement.Purpose));
             }
             else
             {

@@ -1,6 +1,5 @@
 @page "/Account/Manage/StepUp/{Purpose}"
 
-@using System.ComponentModel.DataAnnotations
 @using AspNetCoreAuthSample.Data
 @using Microsoft.AspNetCore.Authentication
 @using Microsoft.AspNetCore.Identity
@@ -10,6 +9,7 @@
 @inject StepUpGrants Grants
 @inject CredentialPasskeyVerification PasskeyVerification
 @inject IdentityRedirectManager RedirectManager
+@inject NavigationManager NavigationManager
 
 <PageTitle>Verify your identity</PageTitle>
 
@@ -17,41 +17,20 @@
 <StatusMessage Message="@message" />
 @if (user is not null)
 {
-    <p>
-        @(purpose switch
-        {
-            StepUpPurpose.PasswordChange => "Verify your identity to authorize one password change within five minutes.",
-            StepUpPurpose.RecentSignIns => "Verify your identity to view recent sign-in activity for the next five minutes.",
-            StepUpPurpose.Credentials => "Verify your identity to manage sign-in credentials for the next five minutes.",
-            _ => "Verify your identity to manage two-factor authentication for the next five minutes."
-        })
-    </p>
-    <EditForm Model="Input" FormName="step-up" OnValidSubmit="VerifyAsync" method="post">
-        <DataAnnotationsValidator />
-        <ValidationSummary class="text-danger" />
-        @if (canUseStandardFactors && requiresPassword)
-        {
-            <div class="mb-3">
-                <label for="step-up-password" class="form-label">Current password</label>
-                <input id="step-up-password" name="Input.Password" type="password" autocomplete="current-password" class="form-control" required />
-            </div>
-        }
-        @if (canUseStandardFactors && requiresAuthenticator)
-        {
-            <div class="mb-3">
-                <label for="step-up-code" class="form-label">Authenticator code</label>
-                <input id="step-up-code" name="Input.Code" inputmode="numeric" autocomplete="one-time-code" class="form-control" required />
-            </div>
-        }
-        @if (canUseStandardFactors)
-        {
-            <button type="submit" class="btn btn-primary">Verify</button>
-        }
-        @if (canUsePasskey)
-        {
-            <PasskeySubmit Operation="PasskeyOperation.VerifyCredentials" Name="Input.Passkey" class="btn btn-outline-primary">Verify with a passkey</PasskeySubmit>
-        }
-    </EditForm>
+    <VerifyIdentityForm Description="@VerificationDescription"
+                        AskForPassword="@(canUseStandardFactors && requiresPassword)"
+                        AskForAuthenticatorCode="@(canUseStandardFactors && requiresAuthenticator)"
+                        OfferPasskey="canUsePasskey"
+                        OnVerify="VerifyAsync">
+        <AlternativeMethod>
+            @if (canChooseActivityMethod)
+            {
+                <a href="@NavigationManager.GetUriWithQueryParameter("method", requiresPassword ? "authenticator" : "password")">
+                    @(requiresPassword ? "Use authenticator code instead" : "Use password instead")
+                </a>
+            }
+        </AlternativeMethod>
+    </VerifyIdentityForm>
 }
 
 @code {
@@ -61,11 +40,11 @@
     [SupplyParameterFromQuery]
     private string? Destination { get; set; }
 
+    [SupplyParameterFromQuery]
+    private string? Method { get; set; }
+
     [CascadingParameter]
     private HttpContext HttpContext { get; set; } = default!;
-
-    [SupplyParameterFromForm]
-    private InputModel Input { get; set; } = default!;
 
     [SupplyParameterFromTempData(Name = IdentityRedirectManager.StatusMessageKey)]
     private string? IdentityStatusMessage { get; set; }
@@ -76,13 +55,21 @@
     private bool requiresAuthenticator;
     private bool canUseStandardFactors;
     private bool canUsePasskey;
+    private bool canChooseActivityMethod;
     private string sessionId = "";
     private string? message;
+
+    private string VerificationDescription => purpose switch
+    {
+        StepUpPurpose.PasswordChange => "Verify your identity to authorize one password change within five minutes.",
+        StepUpPurpose.RecentSignIns => "Verify your identity to view recent sign-in activity for the next five minutes.",
+        StepUpPurpose.Credentials => "Verify your identity to manage sign-in credentials for the next five minutes.",
+        _ => "Verify your identity to manage two-factor authentication for the next five minutes."
+    };
 
     protected override async Task OnInitializedAsync()
     {
         HttpContext.Response.Headers.CacheControl = "no-store";
-        Input ??= new();
         StepUpPurpose? requestedPurpose = Purpose switch
         {
             "mfa-management" => StepUpPurpose.MfaManagement,
@@ -115,10 +102,14 @@
         }
 
         sessionId = currentSession;
-        requiresAuthenticator = await UserManager.GetTwoFactorEnabledAsync(user);
+        var hasAuthenticator = await UserManager.GetTwoFactorEnabledAsync(user);
+        var hasPassword = await UserManager.HasPasswordAsync(user);
+        canChooseActivityMethod = purpose == StepUpPurpose.RecentSignIns && hasAuthenticator && hasPassword;
+        var useActivityPassword = canChooseActivityMethod && Method == "password";
+        requiresAuthenticator = hasAuthenticator && !useActivityPassword;
         requiresPassword = purpose != StepUpPurpose.RecentSignIns || !requiresAuthenticator;
         canUsePasskey = purpose == StepUpPurpose.Credentials && (await UserManager.GetPasskeysAsync(user)).Count > 0;
-        canUseStandardFactors = !requiresPassword || await UserManager.HasPasswordAsync(user);
+        canUseStandardFactors = !requiresPassword || hasPassword;
         if (purpose == StepUpPurpose.MfaManagement && !requiresAuthenticator && !canUseStandardFactors &&
             HttpMethods.IsGet(HttpContext.Request.Method))
         {
@@ -138,7 +129,7 @@
         }
     }
 
-    private async Task VerifyAsync()
+    private async Task VerifyAsync(VerifyIdentityForm.VerificationInput input)
     {
         if (user is null)
         {
@@ -152,19 +143,19 @@
         }
 
         var stampBeforeVerification = await UserManager.GetSecurityStampAsync(user);
-        if (canUsePasskey && !string.IsNullOrEmpty(Input.Passkey?.Error))
+        if (canUsePasskey && !string.IsNullOrEmpty(input.Passkey?.Error))
         {
             message = "Error: Passkey verification could not be completed.";
             return;
         }
 
-        var code = Input.Code?.Replace(" ", "").Replace("-", "");
-        var usingPasskey = Input.Passkey?.CredentialJson is { Length: > 0 };
+        var code = input.Code?.Replace(" ", "").Replace("-", "");
+        var usingPasskey = input.Passkey?.CredentialJson is { Length: > 0 };
         var verified = usingPasskey
-            ? canUsePasskey && Input.Passkey?.ChallengeId is { } challengeId &&
-                await PasskeyVerification.VerifyAsync(HttpContext, user, sessionId, challengeId, Input.Passkey.CredentialJson!)
+            ? canUsePasskey && input.Passkey?.ChallengeId is { } challengeId &&
+                await PasskeyVerification.VerifyAsync(HttpContext, user, sessionId, challengeId, input.Passkey.CredentialJson!)
             : canUseStandardFactors && (!requiresPassword ||
-                (!string.IsNullOrEmpty(Input.Password) && await UserManager.CheckPasswordAsync(user, Input.Password))) &&
+                (!string.IsNullOrEmpty(input.Password) && await UserManager.CheckPasswordAsync(user, input.Password))) &&
             (!requiresAuthenticator ||
                 (code is { Length: 6 } && await UserManager.VerifyTwoFactorTokenAsync(
                     user, UserManager.Options.Tokens.AuthenticatorTokenProvider, code)));
@@ -224,22 +215,5 @@
             },
             _ => "Account/Manage/TwoFactorAuthentication"
         });
-    }
-
-    private sealed class InputModel
-    {
-        public string? Password { get; set; }
-
-        [StringLength(32)]
-        public string? Code { get; set; }
-
-        public PasskeyVerificationInput? Passkey { get; set; }
-    }
-
-    private sealed class PasskeyVerificationInput
-    {
-        public Guid? ChallengeId { get; set; }
-        public string? CredentialJson { get; set; }
-        public string? Error { get; set; }
     }
 }

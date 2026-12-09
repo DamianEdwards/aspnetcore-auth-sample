@@ -23,14 +23,42 @@ public sealed class StepUpTests
     private const string Password = "Example-password-42!";
 
     [Fact]
+    public async Task AuthenticatorSetupRendersAnInlineQrCodeAfterStepUp()
+    {
+        using var app = new SampleApp();
+        using var browser = await SignInAsync(app);
+        using var gated = await browser.GetAsync(Manage + "EnableAuthenticator");
+        Assert.Equal(Manage + "StepUp/mfa-management", Redirect(gated));
+        using var verification = await VerifyAsync(browser, "mfa-management");
+        Assert.Equal(Manage + "TwoFactorAuthentication", Redirect(verification));
+
+        using var setup = await browser.GetAsync(Manage + "EnableAuthenticator");
+        Assert.Equal(HttpStatusCode.OK, setup.StatusCode);
+        Assert.True(setup.Headers.CacheControl?.NoStore);
+        var html = await setup.Content.ReadAsStringAsync();
+        Assert.Matches("<kbd>[a-z2-7 ]+</kbd>", html);
+        var image = Regex.Match(html, "<img src=\"data:image/png;base64,([^\"]+)\"");
+        Assert.True(image.Success, "The setup page should embed the QR image instead of linking to a QR service.");
+        var png = Convert.FromBase64String(WebUtility.HtmlDecode(image.Groups[1].Value));
+        Assert.Equal("89504E470D0A1A0A", Convert.ToHexString(png.AsSpan(0, 8)));
+    }
+
+    [Fact]
     public async Task CredentialGrantIsScopedAndExpires()
     {
         using var app = new SampleApp();
         using var browser = await SignInAsync(app);
-        foreach (var destination in new[] { "Passkeys", "RenamePasskey/example", "Email", "ExternalLogins", "SetPassword" })
+        foreach (var (page, query) in new[]
         {
-            using var response = await browser.GetAsync(Manage + destination);
-            Assert.StartsWith(Manage + "StepUp/credentials", Redirect(response));
+            ("Passkeys", ""),
+            ("RenamePasskey/example", ""),
+            ("Email", "?destination=email"),
+            ("ExternalLogins", "?destination=external"),
+            ("SetPassword", "?destination=set-password")
+        })
+        {
+            using var response = await browser.GetAsync(Manage + page);
+            Assert.Equal(Manage + "StepUp/credentials" + query, Redirect(response));
         }
 
         using var creation = await PostAsync(browser, "/Account/PasskeyCreationOptions");
@@ -283,6 +311,35 @@ public sealed class StepUpTests
         var activityHtml = await activityPrompt.Content.ReadAsStringAsync();
         Assert.Contains("id=\"step-up-code\"", activityHtml);
         Assert.DoesNotContain("id=\"step-up-password\"", activityHtml);
+        var passwordLink = GetRenderedLink(browser, activityHtml, "Use password instead");
+        Assert.Equal(Manage + "StepUp/recent-sign-ins?method=password", passwordLink.PathAndQuery);
+
+        using var invalidCode = await PostAsync(browser, Manage + "StepUp/recent-sign-ins",
+            ("_handler", "step-up"), ("Input.Code", "invalid"), ("Input.Password", Password));
+        Assert.Equal(HttpStatusCode.OK, invalidCode.StatusCode);
+        Assert.Contains("The authenticator code is incorrect.", await invalidCode.Content.ReadAsStringAsync());
+
+        using var passwordPrompt = await browser.GetAsync(passwordLink);
+        var passwordHtml = await passwordPrompt.Content.ReadAsStringAsync();
+        Assert.Contains("id=\"step-up-password\"", passwordHtml);
+        Assert.DoesNotContain("id=\"step-up-code\"", passwordHtml);
+        var authenticatorLink = GetRenderedLink(browser, passwordHtml, "Use authenticator code instead");
+        Assert.Equal(Manage + "StepUp/recent-sign-ins?method=authenticator", authenticatorLink.PathAndQuery);
+        using var authenticatorPrompt = await browser.GetAsync(authenticatorLink);
+        Assert.Contains("id=\"step-up-code\"", await authenticatorPrompt.Content.ReadAsStringAsync());
+        using var passwordVerification = await VerifyAsync(browser, "recent-sign-ins?method=password");
+        Assert.Equal(Manage + "RecentSignIns", Redirect(passwordVerification));
+
+        foreach (var purpose in new[] { "mfa-management", "password-change", "credentials" })
+        {
+            using var response = await VerifyAsync(browser, purpose + "?method=password");
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var prompt = await response.Content.ReadAsStringAsync();
+            Assert.Contains("id=\"step-up-password\"", prompt);
+            Assert.Contains("id=\"step-up-code\"", prompt);
+            Assert.DoesNotContain("Use password instead", prompt);
+        }
+
         using var activity = await PostAsync(browser, Manage + "StepUp/recent-sign-ins",
             ("_handler", "step-up"), ("Input.Code", SampleApp.GetAuthenticatorCode(key)));
         Assert.Equal(Manage + "RecentSignIns", Redirect(activity));
@@ -306,6 +363,14 @@ public sealed class StepUpTests
         using var newAuthenticator = await PostAsync(freshBrowser, twoFactor,
             ("_handler", "login-with-2fa"), ("Input.TwoFactorCode", SampleApp.GetAuthenticatorCode(key)));
         Assert.Equal("/", Redirect(newAuthenticator));
+    }
+
+    private static Uri GetRenderedLink(HttpClient browser, string html, string text)
+    {
+        var link = Regex.Match(html, $"""<a href="([^"]+)">\s*{Regex.Escape(text)}\s*</a>""");
+        Assert.True(link.Success, $"Expected a link labeled '{text}'.");
+        // The app's <base> element makes the browser resolve links against the app root.
+        return new Uri(browser.BaseAddress!, WebUtility.HtmlDecode(link.Groups[1].Value));
     }
 
     private static async Task<HttpClient> SignInAsync(SampleApp app)
