@@ -61,17 +61,23 @@ The token samples will use a small client and a protected API to compare three w
 
 ### ASP.NET Core Identity bearer tokens
 
+Tracked in [#1](https://github.com/DamianEdwards/aspnetcore-auth-sample/issues/1).
+
 Start with a .NET client that signs in through [`MapIdentityApi`](https://learn.microsoft.com/aspnet/core/security/authentication/identity-api-authorization), calls a protected API, and refreshes an expired access token. Show what succeeds with a valid token and what the API returns when the token is missing or expired.
 
 This is the baseline: anyone presenting a valid bearer token can use it. Identity's built-in tokens are opaque, proprietary tokens, not JWTs. The built-in endpoints are not an OAuth authorization server, so the next two samples will use an authorization server that supports the relevant standard rather than extending `MapIdentityApi` into one.
 
 ### Key-bound tokens with DPoP
 
+Tracked in [#2](https://github.com/DamianEdwards/aspnetcore-auth-sample/issues/2).
+
 Use a native .NET client and an OAuth authorization server that supports [Demonstrating Proof of Possession (DPoP), RFC 9449](https://www.rfc-editor.org/rfc/rfc9449.html). The server binds the access token to the client's public key; the client signs a fresh proof when calling the API. The API accepts the bound token with a valid proof from the matching key and rejects it when the proof is missing or uses a different key.
 
 Call these tokens **key-bound**, not device-bound: DPoP proves possession of a key, not that it lives on a particular physical device. Hardware-backed, non-exportable key storage could be a separate example.
 
 ### Certificate-bound tokens with mutual TLS
+
+Tracked in [#3](https://github.com/DamianEdwards/aspnetcore-auth-sample/issues/3).
 
 Use a service client and an OAuth authorization server that supports [mutual TLS and certificate-bound access tokens, RFC 8705](https://www.rfc-editor.org/rfc/rfc8705.html). The authorization server binds the token to the client certificate, and the API checks that the certificate presented on the TLS connection matches the token binding. Demonstrate acceptance with the matching certificate and rejection without it or with a different certificate.
 
