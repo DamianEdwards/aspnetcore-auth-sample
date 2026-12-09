@@ -1,0 +1,168 @@
+@page "/Account/Manage/StepUp/{Purpose}"
+
+@using System.ComponentModel.DataAnnotations
+@using AspNetCoreAuthSample.Data
+@using Microsoft.AspNetCore.Authentication
+@using Microsoft.AspNetCore.Identity
+
+@inject UserManager<ApplicationUser> UserManager
+@inject SignInManager<ApplicationUser> SignInManager
+@inject StepUpGrants Grants
+@inject IdentityRedirectManager RedirectManager
+
+<PageTitle>Verify your identity</PageTitle>
+
+<h3>Verify your identity</h3>
+<StatusMessage Message="@message" />
+@if (user is not null)
+{
+    <p>
+        @(IsPasswordChange
+            ? "Verify your identity to authorize one password change within five minutes."
+            : "Verify your identity to manage two-factor authentication for the next five minutes.")
+    </p>
+    <EditForm Model="Input" FormName="step-up" OnValidSubmit="VerifyAsync" method="post">
+        <DataAnnotationsValidator />
+        <ValidationSummary class="text-danger" />
+        <div class="mb-3">
+            <label for="step-up-password" class="form-label">Current password</label>
+            <input id="step-up-password" name="Input.Password" type="password" autocomplete="current-password" class="form-control" required />
+        </div>
+        @if (requiresAuthenticator)
+        {
+            <div class="mb-3">
+                <label for="step-up-code" class="form-label">Authenticator code</label>
+                <input id="step-up-code" name="Input.Code" inputmode="numeric" autocomplete="one-time-code" class="form-control" required />
+            </div>
+        }
+        <button type="submit" class="btn btn-primary">Verify</button>
+    </EditForm>
+}
+
+@code {
+    [Parameter]
+    public string Purpose { get; set; } = "";
+
+    [CascadingParameter]
+    private HttpContext HttpContext { get; set; } = default!;
+
+    [SupplyParameterFromForm]
+    private InputModel Input { get; set; } = default!;
+
+    [SupplyParameterFromTempData(Name = IdentityRedirectManager.StatusMessageKey)]
+    private string? IdentityStatusMessage { get; set; }
+
+    private ApplicationUser? user;
+    private bool requiresAuthenticator;
+    private string? message;
+    private bool IsPasswordChange => Purpose == "password-change";
+
+    protected override async Task OnInitializedAsync()
+    {
+        HttpContext.Response.Headers.CacheControl = "no-store";
+        Input ??= new();
+        if (IsPasswordChange)
+        {
+            message = IdentityStatusMessage;
+            IdentityStatusMessage = null;
+        }
+
+        if (Purpose is not ("mfa-management" or "password-change"))
+        {
+            HttpContext.Response.StatusCode = StatusCodes.Status404NotFound;
+            message = "Error: Unknown verification purpose.";
+            return;
+        }
+
+        var ticket = await HttpContext.AuthenticateAsync(IdentityConstants.ApplicationScheme);
+        user = await SignInManager.ValidateSecurityStampAsync(ticket.Principal);
+        if (user is null || StepUpGrants.GetSessionId(ticket) is null || !await SignInManager.CanSignInAsync(user))
+        {
+            user = null;
+            message = "Error: Sign out and sign back in before verifying your identity.";
+            return;
+        }
+
+        if (!await UserManager.HasPasswordAsync(user))
+        {
+            user = null;
+            if (IsPasswordChange && HttpMethods.IsGet(HttpContext.Request.Method))
+            {
+                RedirectManager.RedirectTo("Account/Manage/SetPassword");
+                return;
+            }
+            message = "Error: This verification flow requires an account with a password.";
+            return;
+        }
+
+        requiresAuthenticator = await UserManager.GetTwoFactorEnabledAsync(user);
+    }
+
+    private async Task VerifyAsync()
+    {
+        if (user is null)
+        {
+            return;
+        }
+
+        if (UserManager.SupportsUserLockout && await UserManager.IsLockedOutAsync(user))
+        {
+            message = "Error: Your account is locked. Try again later.";
+            return;
+        }
+
+        var stampBeforeVerification = await UserManager.GetSecurityStampAsync(user);
+        var code = Input.Code?.Replace(" ", "").Replace("-", "");
+        var verified = await UserManager.CheckPasswordAsync(user, Input.Password) &&
+            (!requiresAuthenticator ||
+                (code is { Length: 6 } && await UserManager.VerifyTwoFactorTokenAsync(
+                    user, UserManager.Options.Tokens.AuthenticatorTokenProvider, code)));
+
+        if (!verified)
+        {
+            if (UserManager.SupportsUserLockout && !(await UserManager.AccessFailedAsync(user)).Succeeded)
+            {
+                message = "Error: The verification attempt could not be recorded. Try again.";
+                return;
+            }
+            message = "Error: The password or authenticator code is incorrect.";
+            return;
+        }
+
+        if (UserManager.SupportsUserLockout && !(await UserManager.ResetAccessFailedCountAsync(user)).Succeeded)
+        {
+            message = "Error: Verification could not be completed. Try again.";
+            return;
+        }
+
+        // Create the initial setup key before issuing the grant: setting the key changes the security stamp.
+        if (!IsPasswordChange && !requiresAuthenticator && string.IsNullOrEmpty(await UserManager.GetAuthenticatorKeyAsync(user)) &&
+            !(await UserManager.ResetAuthenticatorKeyAsync(user)).Succeeded)
+        {
+            message = "Error: The authenticator setup key could not be initialized. Try again.";
+            return;
+        }
+
+        if (stampBeforeVerification != await UserManager.GetSecurityStampAsync(user))
+        {
+            await SignInManager.RefreshSignInAsync(user);
+        }
+
+        var operationId = await Grants.IssueAsync(HttpContext, user, IsPasswordChange);
+        if (operationId is { } id)
+        {
+            RedirectManager.RedirectTo("Account/Manage/ChangePassword", new() { ["operation"] = id.ToString("N") });
+            return;
+        }
+        RedirectManager.RedirectTo("Account/Manage/TwoFactorAuthentication");
+    }
+
+    private sealed class InputModel
+    {
+        [Required]
+        public string Password { get; set; } = "";
+
+        [StringLength(32)]
+        public string? Code { get; set; }
+    }
+}
