@@ -1,4 +1,5 @@
 ﻿@page "/Account/Manage/RenamePasskey/{Id}"
+@attribute [Microsoft.AspNetCore.Authorization.Authorize(Policy = StepUpAuthentication.Credentials)]
 
 @using AspNetCoreAuthSample.Data
 @using System.ComponentModel.DataAnnotations

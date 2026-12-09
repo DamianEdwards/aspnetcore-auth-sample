@@ -57,7 +57,10 @@
     }
     @if (hasAuthenticator)
     {
-        <a href="Account/Manage/ResetAuthenticator" class="btn btn-primary">Reset authenticator app</a>
+        @if (is2faEnabled)
+        {
+            <a href="Account/Manage/ReplaceAuthenticator" class="btn btn-primary">Replace authenticator app</a>
+        }
     }
 }
 else

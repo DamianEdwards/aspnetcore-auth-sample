@@ -4,8 +4,8 @@
 ## Get latest from `dotnet new gitignore`
 
 # Local ASP.NET Core Identity database and SQLite sidecars
-/Data/app.db
-/Data/app.db-*
+/src/AspNetCoreAuthSample/Data/app.db
+/src/AspNetCoreAuthSample/Data/app.db-*
 
 # dotenv files
 .env

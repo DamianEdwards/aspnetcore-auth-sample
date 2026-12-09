@@ -69,6 +69,15 @@ customElements.define('passkey-submit', class extends HTMLElement {
 
         if (this.attrs.operation === 'Create') {
             return await createCredential(signal);
+        } else if (this.attrs.operation === 'VerifyCredentials') {
+            const url = new URL('Account/Manage/CredentialPasskeyOptions', document.baseURI);
+            const response = await fetchWithErrorHandling(url, { method: 'POST', signal });
+            const { id, options } = await response.json();
+            const credential = await navigator.credentials.get({
+                publicKey: PublicKeyCredential.parseRequestOptionsFromJSON(options),
+                signal,
+            });
+            return { id, credential };
         } else if (this.attrs.operation === 'Request') {
             const email = new FormData(this.internals.form).get(this.attrs.emailName);
             const mediation = useConditionalMediation ? 'conditional' : undefined;
@@ -85,8 +94,12 @@ customElements.define('passkey-submit', class extends HTMLElement {
         const formData = new FormData();
         try {
             const credential = await this.obtainCredential(useConditionalMediation, signal);
-            const credentialJson = JSON.stringify(credential);
+            const isVerification = this.attrs.operation === 'VerifyCredentials';
+            const credentialJson = JSON.stringify(isVerification ? credential.credential : credential);
             formData.append(`${this.attrs.name}.CredentialJson`, credentialJson);
+            if (isVerification) {
+                formData.append(`${this.attrs.name}.ChallengeId`, credential.id);
+            }
         } catch (error) {
             if (error.name === 'AbortError') {
                 // The user explicitly canceled the operation - return without error.

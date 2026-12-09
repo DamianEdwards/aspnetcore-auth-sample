@@ -1,0 +1,245 @@
+@page "/Account/Manage/StepUp/{Purpose}"
+
+@using System.ComponentModel.DataAnnotations
+@using AspNetCoreAuthSample.Data
+@using Microsoft.AspNetCore.Authentication
+@using Microsoft.AspNetCore.Identity
+
+@inject UserManager<ApplicationUser> UserManager
+@inject SignInManager<ApplicationUser> SignInManager
+@inject StepUpGrants Grants
+@inject CredentialPasskeyVerification PasskeyVerification
+@inject IdentityRedirectManager RedirectManager
+
+<PageTitle>Verify your identity</PageTitle>
+
+<h3>Verify your identity</h3>
+<StatusMessage Message="@message" />
+@if (user is not null)
+{
+    <p>
+        @(purpose switch
+        {
+            StepUpPurpose.PasswordChange => "Verify your identity to authorize one password change within five minutes.",
+            StepUpPurpose.RecentSignIns => "Verify your identity to view recent sign-in activity for the next five minutes.",
+            StepUpPurpose.Credentials => "Verify your identity to manage sign-in credentials for the next five minutes.",
+            _ => "Verify your identity to manage two-factor authentication for the next five minutes."
+        })
+    </p>
+    <EditForm Model="Input" FormName="step-up" OnValidSubmit="VerifyAsync" method="post">
+        <DataAnnotationsValidator />
+        <ValidationSummary class="text-danger" />
+        @if (canUseStandardFactors && requiresPassword)
+        {
+            <div class="mb-3">
+                <label for="step-up-password" class="form-label">Current password</label>
+                <input id="step-up-password" name="Input.Password" type="password" autocomplete="current-password" class="form-control" required />
+            </div>
+        }
+        @if (canUseStandardFactors && requiresAuthenticator)
+        {
+            <div class="mb-3">
+                <label for="step-up-code" class="form-label">Authenticator code</label>
+                <input id="step-up-code" name="Input.Code" inputmode="numeric" autocomplete="one-time-code" class="form-control" required />
+            </div>
+        }
+        @if (canUseStandardFactors)
+        {
+            <button type="submit" class="btn btn-primary">Verify</button>
+        }
+        @if (canUsePasskey)
+        {
+            <PasskeySubmit Operation="PasskeyOperation.VerifyCredentials" Name="Input.Passkey" class="btn btn-outline-primary">Verify with a passkey</PasskeySubmit>
+        }
+    </EditForm>
+}
+
+@code {
+    [Parameter]
+    public string Purpose { get; set; } = "";
+
+    [SupplyParameterFromQuery]
+    private string? Destination { get; set; }
+
+    [CascadingParameter]
+    private HttpContext HttpContext { get; set; } = default!;
+
+    [SupplyParameterFromForm]
+    private InputModel Input { get; set; } = default!;
+
+    [SupplyParameterFromTempData(Name = IdentityRedirectManager.StatusMessageKey)]
+    private string? IdentityStatusMessage { get; set; }
+
+    private ApplicationUser? user;
+    private StepUpPurpose purpose;
+    private bool requiresPassword;
+    private bool requiresAuthenticator;
+    private bool canUseStandardFactors;
+    private bool canUsePasskey;
+    private string sessionId = "";
+    private string? message;
+
+    protected override async Task OnInitializedAsync()
+    {
+        HttpContext.Response.Headers.CacheControl = "no-store";
+        Input ??= new();
+        StepUpPurpose? requestedPurpose = Purpose switch
+        {
+            "mfa-management" => StepUpPurpose.MfaManagement,
+            "password-change" => StepUpPurpose.PasswordChange,
+            "recent-sign-ins" => StepUpPurpose.RecentSignIns,
+            "credentials" => StepUpPurpose.Credentials,
+            _ => null
+        };
+        if (requestedPurpose is not { } validPurpose)
+        {
+            HttpContext.Response.StatusCode = StatusCodes.Status404NotFound;
+            message = "Error: Unknown verification purpose.";
+            return;
+        }
+        purpose = validPurpose;
+        if (purpose == StepUpPurpose.PasswordChange)
+        {
+            message = IdentityStatusMessage;
+            IdentityStatusMessage = null;
+        }
+
+        var ticket = await HttpContext.AuthenticateAsync(IdentityConstants.ApplicationScheme);
+        user = await SignInManager.ValidateSecurityStampAsync(ticket.Principal);
+        if (user is null || StepUpGrants.GetSessionId(ticket) is not { } currentSession ||
+            !await SignInManager.CanSignInAsync(user))
+        {
+            user = null;
+            message = "Error: Sign out and sign back in before verifying your identity.";
+            return;
+        }
+
+        sessionId = currentSession;
+        requiresAuthenticator = await UserManager.GetTwoFactorEnabledAsync(user);
+        requiresPassword = purpose != StepUpPurpose.RecentSignIns || !requiresAuthenticator;
+        canUsePasskey = purpose == StepUpPurpose.Credentials && (await UserManager.GetPasskeysAsync(user)).Count > 0;
+        canUseStandardFactors = !requiresPassword || await UserManager.HasPasswordAsync(user);
+        if (purpose == StepUpPurpose.MfaManagement && !requiresAuthenticator && !canUseStandardFactors &&
+            HttpMethods.IsGet(HttpContext.Request.Method))
+        {
+            RedirectManager.RedirectTo("Account/Manage/ReplaceAuthenticator");
+            return;
+        }
+        if (!canUseStandardFactors && !canUsePasskey)
+        {
+            user = null;
+            if (purpose == StepUpPurpose.PasswordChange && HttpMethods.IsGet(HttpContext.Request.Method))
+            {
+                RedirectManager.RedirectTo("Account/Manage/SetPassword");
+                return;
+            }
+            message = "Error: This verification flow requires an account with a password.";
+            return;
+        }
+    }
+
+    private async Task VerifyAsync()
+    {
+        if (user is null)
+        {
+            return;
+        }
+
+        if (UserManager.SupportsUserLockout && await UserManager.IsLockedOutAsync(user))
+        {
+            message = "Error: Your account is locked. Try again later.";
+            return;
+        }
+
+        var stampBeforeVerification = await UserManager.GetSecurityStampAsync(user);
+        if (canUsePasskey && !string.IsNullOrEmpty(Input.Passkey?.Error))
+        {
+            message = "Error: Passkey verification could not be completed.";
+            return;
+        }
+
+        var code = Input.Code?.Replace(" ", "").Replace("-", "");
+        var usingPasskey = Input.Passkey?.CredentialJson is { Length: > 0 };
+        var verified = usingPasskey
+            ? canUsePasskey && Input.Passkey?.ChallengeId is { } challengeId &&
+                await PasskeyVerification.VerifyAsync(HttpContext, user, sessionId, challengeId, Input.Passkey.CredentialJson!)
+            : canUseStandardFactors && (!requiresPassword ||
+                (!string.IsNullOrEmpty(Input.Password) && await UserManager.CheckPasswordAsync(user, Input.Password))) &&
+            (!requiresAuthenticator ||
+                (code is { Length: 6 } && await UserManager.VerifyTwoFactorTokenAsync(
+                    user, UserManager.Options.Tokens.AuthenticatorTokenProvider, code)));
+
+        if (!verified)
+        {
+            if (UserManager.SupportsUserLockout && !(await UserManager.AccessFailedAsync(user)).Succeeded)
+            {
+                message = "Error: The verification attempt could not be recorded. Try again.";
+                return;
+            }
+            message = usingPasskey ? "Error: The passkey could not be verified." : (requiresPassword, requiresAuthenticator) switch
+            {
+                (true, true) => "Error: The password or authenticator code is incorrect.",
+                (true, false) => "Error: The password is incorrect.",
+                _ => "Error: The authenticator code is incorrect."
+            };
+            return;
+        }
+
+        if (UserManager.SupportsUserLockout && !(await UserManager.ResetAccessFailedCountAsync(user)).Succeeded)
+        {
+            message = "Error: Verification could not be completed. Try again.";
+            return;
+        }
+
+        // Create the initial setup key before issuing the grant: setting the key changes the security stamp.
+        if (purpose == StepUpPurpose.MfaManagement && !requiresAuthenticator &&
+            string.IsNullOrEmpty(await UserManager.GetAuthenticatorKeyAsync(user)) &&
+            !(await UserManager.ResetAuthenticatorKeyAsync(user)).Succeeded)
+        {
+            message = "Error: The authenticator setup key could not be initialized. Try again.";
+            return;
+        }
+
+        if (stampBeforeVerification != await UserManager.GetSecurityStampAsync(user))
+        {
+            await SignInManager.RefreshSignInAsync(user);
+        }
+
+        var operationId = await Grants.IssueAsync(HttpContext, user, purpose);
+        if (operationId is { } id)
+        {
+            RedirectManager.RedirectTo("Account/Manage/ChangePassword", new() { ["operation"] = id.ToString("N") });
+            return;
+        }
+        RedirectManager.RedirectTo(purpose switch
+        {
+            StepUpPurpose.RecentSignIns => "Account/Manage/RecentSignIns",
+            StepUpPurpose.Credentials => Destination switch
+            {
+                "email" => "Account/Manage/Email",
+                "external" => "Account/Manage/ExternalLogins",
+                "set-password" => "Account/Manage/SetPassword",
+                "enroll-authenticator" => "Account/Manage/ReplaceAuthenticator",
+                _ => "Account/Manage/Passkeys"
+            },
+            _ => "Account/Manage/TwoFactorAuthentication"
+        });
+    }
+
+    private sealed class InputModel
+    {
+        public string? Password { get; set; }
+
+        [StringLength(32)]
+        public string? Code { get; set; }
+
+        public PasskeyVerificationInput? Passkey { get; set; }
+    }
+
+    private sealed class PasskeyVerificationInput
+    {
+        public Guid? ChallengeId { get; set; }
+        public string? CredentialJson { get; set; }
+        public string? Error { get; set; }
+    }
+}

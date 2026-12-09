@@ -1,0 +1,45 @@
+@page "/Account/Manage/RecentSignIns"
+@attribute [Microsoft.AspNetCore.Authorization.Authorize(Policy = StepUpAuthentication.RecentSignIns)]
+
+@using AspNetCoreAuthSample.Data
+@using Microsoft.AspNetCore.Identity
+
+@inject UserManager<ApplicationUser> UserManager
+@inject SignInActivity Activity
+@inject IdentityRedirectManager RedirectManager
+
+<PageTitle>Recent sign-in activity</PageTitle>
+
+<h3>Recent sign-in activity</h3>
+<p>Up to 10 successful sign-ins over the past seven days. Activity is cleared when the sample restarts.</p>
+@if (entries.Count == 0)
+{
+    <p>No recent sign-ins recorded.</p>
+}
+else
+{
+    <ul>
+        @foreach (var entry in entries)
+        {
+            <li><time datetime="@entry.ToString("O")">@entry.ToString("yyyy-MM-dd HH:mm:ss") UTC</time></li>
+        }
+    </ul>
+}
+
+@code {
+    [CascadingParameter]
+    private HttpContext HttpContext { get; set; } = default!;
+
+    private IReadOnlyList<DateTimeOffset> entries = [];
+
+    protected override void OnInitialized()
+    {
+        if (UserManager.GetUserId(HttpContext.User) is not { } userId)
+        {
+            RedirectManager.RedirectTo("Account/InvalidUser");
+            return;
+        }
+
+        entries = Activity.GetRecent(userId);
+    }
+}

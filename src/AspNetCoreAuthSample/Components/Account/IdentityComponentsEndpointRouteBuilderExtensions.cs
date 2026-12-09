@@ -10,6 +10,7 @@ using Microsoft.Extensions.Primitives;
 using AspNetCoreAuthSample.Components.Account.Pages;
 using AspNetCoreAuthSample.Components.Account.Pages.Manage;
 using AspNetCoreAuthSample.Data;
+using AspNetCoreAuthSample.Security;
 
 namespace Microsoft.AspNetCore.Routing;
 
@@ -76,7 +77,7 @@ internal static class IdentityComponentsEndpointRouteBuilderExtensions
                 DisplayName = userName
             });
             return TypedResults.Content(optionsJson, contentType: "application/json");
-        });
+        }).RequireAuthorization(StepUpAuthentication.Credentials);
 
         accountGroup.MapPost("/PasskeyRequestOptions", [RequireAntiforgeryToken] async (
             HttpContext context,
@@ -97,6 +98,31 @@ internal static class IdentityComponentsEndpointRouteBuilderExtensions
 
         var manageGroup = accountGroup.MapGroup("/Manage").RequireAuthorization();
 
+        manageGroup.MapPost("/CredentialPasskeyOptions", [RequireAntiforgeryToken] async (
+            HttpContext context,
+            SignInManager<ApplicationUser> signInManager,
+            UserManager<ApplicationUser> userManager,
+            CredentialPasskeyVerification verification) =>
+        {
+            if (context.Features.Get<IAntiforgeryValidationFeature>() is not { IsValid: true })
+            {
+                return Results.BadRequest("Antiforgery validation failed.");
+            }
+
+            context.Response.Headers.CacheControl = "no-store";
+            var ticket = await context.AuthenticateAsync(IdentityConstants.ApplicationScheme);
+            if (StepUpGrants.GetSessionId(ticket) is not { } sessionId ||
+                await signInManager.ValidateSecurityStampAsync(ticket.Principal) is not { } user ||
+                !await signInManager.CanSignInAsync(user) ||
+                await userManager.IsLockedOutAsync(user) ||
+                (await userManager.GetPasskeysAsync(user)).Count == 0)
+            {
+                return Results.StatusCode(StatusCodes.Status403Forbidden);
+            }
+
+            return Results.Json(await verification.BeginAsync(context, user, sessionId));
+        });
+
         manageGroup.MapPost("/LinkExternalLogin", async (
             HttpContext context,
             [FromServices] SignInManager<ApplicationUser> signInManager,
@@ -112,7 +138,7 @@ internal static class IdentityComponentsEndpointRouteBuilderExtensions
 
             var properties = signInManager.ConfigureExternalAuthenticationProperties(provider, redirectUrl, signInManager.UserManager.GetUserId(context.User));
             return TypedResults.Challenge(properties, [provider]);
-        });
+        }).RequireAuthorization(StepUpAuthentication.Credentials);
 
         var loggerFactory = endpoints.ServiceProvider.GetRequiredService<ILoggerFactory>();
         var downloadLogger = loggerFactory.CreateLogger("DownloadPersonalData");

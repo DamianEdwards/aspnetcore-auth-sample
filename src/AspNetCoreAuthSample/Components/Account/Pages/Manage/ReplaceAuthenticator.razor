@@ -1,0 +1,154 @@
+@page "/Account/Manage/ReplaceAuthenticator"
+
+@using System.ComponentModel.DataAnnotations
+@using System.Security.Cryptography
+@using AspNetCoreAuthSample.Data
+@using Microsoft.AspNetCore.Authentication
+@using Microsoft.AspNetCore.DataProtection
+@using Microsoft.AspNetCore.Identity
+
+@inject ApplicationDbContext Database
+@inject IDataProtectionProvider DataProtection
+@inject IUserStore<ApplicationUser> UserStore
+@inject UserManager<ApplicationUser> UserManager
+@inject SignInManager<ApplicationUser> SignInManager
+@inject StepUpGrants Grants
+@inject IdentityRedirectManager RedirectManager
+
+<PageTitle>Set up a new authenticator</PageTitle>
+
+<h3>Set up a new authenticator</h3>
+@if (recoveryCodes is not null)
+{
+    <ShowRecoveryCodes RecoveryCodes="recoveryCodes" StatusMessage="Your new authenticator is enabled." />
+}
+else
+{
+    <StatusMessage Message="@message" />
+    @if (user is not null)
+    {
+        <p>Enter this key in your authenticator app as a time-based account, then enter the resulting code.</p>
+        <p><kbd>@key</kbd></p>
+        <EditForm Model="Input" FormName="replace-authenticator" OnValidSubmit="ReplaceAsync" method="post">
+            <DataAnnotationsValidator />
+            <ValidationSummary class="text-danger" />
+            <input type="hidden" name="Input.SetupToken" value="@Input.SetupToken" />
+            <label for="new-authenticator-code" class="form-label">Authenticator code</label>
+            <input id="new-authenticator-code" name="Input.Code" class="form-control mb-3" inputmode="numeric" autocomplete="one-time-code" required />
+            <button type="submit" class="btn btn-primary">Enable new authenticator</button>
+        </EditForm>
+    }
+}
+
+@code {
+    [CascadingParameter]
+    private HttpContext HttpContext { get; set; } = default!;
+
+    [SupplyParameterFromForm]
+    private InputModel Input { get; set; } = default!;
+
+    private ApplicationUser? user;
+    private string? key;
+    private string? message;
+    private string[]? recoveryCodes;
+
+    protected override async Task OnInitializedAsync()
+    {
+        HttpContext.Response.Headers.CacheControl = "no-store";
+        Input ??= new();
+        var ticket = await HttpContext.AuthenticateAsync(IdentityConstants.ApplicationScheme);
+        var currentUser = await SignInManager.ValidateSecurityStampAsync(ticket.Principal);
+        if (currentUser is null || StepUpGrants.GetSessionId(ticket) is not { } sessionId)
+        {
+            HttpContext.Response.StatusCode = StatusCodes.Status403Forbidden;
+            message = "Error: Sign in again to set up a new authenticator.";
+            return;
+        }
+
+        var mfaEnabled = await UserManager.GetTwoFactorEnabledAsync(currentUser);
+        var hasPassword = await UserManager.HasPasswordAsync(currentUser);
+        var mayReplace = mfaEnabled &&
+            (await Grants.IsAuthorizedAsync(HttpContext, StepUpPurpose.AuthenticatorRecovery) ||
+                await Grants.IsAuthorizedAsync(HttpContext, StepUpPurpose.MfaManagement));
+        var mayEnrollWithPasskey = !mfaEnabled && !hasPassword &&
+            await Grants.IsAuthorizedAsync(HttpContext, StepUpPurpose.Credentials);
+        if (!mayReplace && !mayEnrollWithPasskey)
+        {
+            if (HttpMethods.IsGet(HttpContext.Request.Method) && !mfaEnabled && !hasPassword)
+            {
+                RedirectManager.RedirectTo("Account/Manage/StepUp/credentials", new() { ["destination"] = "enroll-authenticator" });
+                return;
+            }
+            HttpContext.Response.StatusCode = StatusCodes.Status403Forbidden;
+            message = "Error: Use two-factor settings for standard setup, or sign in using a recovery code to replace a lost authenticator.";
+            return;
+        }
+
+        var protector = DataProtection.CreateProtector("AuthenticatorSetup.v1", currentUser.Id, sessionId)
+            .ToTimeLimitedDataProtector();
+        if (HttpMethods.IsGet(HttpContext.Request.Method))
+        {
+            key = UserManager.GenerateNewAuthenticatorKey();
+            Input.SetupToken = protector.Protect(key, TimeSpan.FromMinutes(5));
+        }
+        else
+        {
+            try
+            {
+                key = protector.Unprotect(Input.SetupToken);
+            }
+            catch (CryptographicException)
+            {
+                HttpContext.Response.StatusCode = StatusCodes.Status400BadRequest;
+                message = "Error: This setup has expired. Reopen the setup page and try again.";
+                return;
+            }
+        }
+        user = currentUser;
+    }
+
+    private async Task ReplaceAsync()
+    {
+        if (user is null || key is null)
+        {
+            return;
+        }
+
+        // Verify the staged key through Identity before committing it. The old
+        // authenticator stays active if validation or any database write fails.
+        await using (var transaction = await Database.Database.BeginTransactionAsync())
+        {
+            if (UserStore is not IUserAuthenticatorKeyStore<ApplicationUser> keys)
+            {
+                throw new InvalidOperationException("The Identity store does not support authenticator keys.");
+            }
+
+            await keys.SetAuthenticatorKeyAsync(user, key, HttpContext.RequestAborted);
+            await Database.SaveChangesAsync();
+            var code = Input.Code.Replace(" ", "").Replace("-", "");
+            if (!await UserManager.VerifyTwoFactorTokenAsync(user, UserManager.Options.Tokens.AuthenticatorTokenProvider, code))
+            {
+                message = "Error: The authenticator code is incorrect.";
+                return;
+            }
+            if (!(await UserManager.SetTwoFactorEnabledAsync(user, true)).Succeeded ||
+                await UserManager.GenerateNewTwoFactorRecoveryCodesAsync(user, 10) is not { } codes)
+            {
+                message = "Error: The new authenticator could not be saved. Try again.";
+                return;
+            }
+
+            await transaction.CommitAsync();
+            recoveryCodes = codes.ToArray();
+        }
+        await SignInManager.RefreshSignInAsync(user);
+    }
+
+    private sealed class InputModel
+    {
+        public string SetupToken { get; set; } = "";
+
+        [Required, StringLength(32)]
+        public string Code { get; set; } = "";
+    }
+}
