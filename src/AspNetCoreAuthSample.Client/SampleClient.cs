@@ -263,8 +263,8 @@ internal sealed class SampleClient(Uri server, SessionStore sessions, HttpClient
     {
         if (session.Flow == LoginFlows.Password)
         {
-            throw new ClientException("This command requires you to verify your identity again, which the password " +
-                "flow doesn't support yet. Sign in with client login --flow browser or --flow device.");
+            throw new ClientException("This command requires step-up authentication, which ASP.NET Core Identity " +
+                "API tokens don't support. Sign in with client login --flow browser or --flow device.");
         }
 
         Console.WriteLine("This command requires you to verify your identity again.");

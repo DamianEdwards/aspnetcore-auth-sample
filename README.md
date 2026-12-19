@@ -82,6 +82,14 @@ dotnet run --project src/AspNetCoreAuthSample.Client -- logout
 
 **Which flow to use:** Prefer `browser` on a machine with a browser, and `device` where the client can't open one, such as over SSH or on a TV-style device. Both keep your password in the browser, so MFA, passkeys, lockout, and any future sign-in policy apply unchanged. The `password` flow is included for comparison: the client handles your password, can't use passkeys or external logins, and resembles the OAuth password grant, which [current OAuth security guidance](https://www.rfc-editor.org/rfc/rfc9700.html) says not to use.
 
+**When to move from the Identity API endpoints to OAuth:** The built-in Identity API endpoints suit simple first-party clients that only need to sign in and call your API. Move to OAuth 2.0 and OpenID Connect, as the `browser` and `device` flows here do, once you need any of these:
+
+- Step-up authentication for sensitive operations. Identity API tokens can't carry or request it.
+- Server-side revocation of individual sessions. Identity API tokens can't be revoked.
+- Sender-constrained tokens, such as DPoP or mutual TLS.
+- Third-party clients, user consent, or scopes.
+- Sign-in with passkeys, external providers, or any future sign-in policy, without changing the client.
+
 The executable is named `client`. Run `client --help` or `client login --help` to see the available commands and options. It defaults to `https://localhost:7183`; set `AUTH_SAMPLE_URL` to use a different trusted HTTPS origin. Use the web app for registration, passkeys, and account recovery. If you register during a browser or device sign-in, the confirmation page links back to that sign-in.
 
 ### How the console client works
@@ -107,7 +115,7 @@ In the client, each flow is in its own file under [`Flows`](src/AspNetCoreAuthSa
 
 The API accepts a stepped-up token for five minutes after verification, and only while the account's security stamp is unchanged and the account isn't locked out. Refreshing a token drops the step-up claims, so a refresh can't extend it. Within five minutes, later calls don't prompt again.
 
-The `password` flow can't step up yet: the client tells you to sign in with `--flow browser` or `--flow device`. MFA management and password changes have no console commands yet.
+The `password` flow deliberately doesn't support step-up. Identity API bearer tokens are opaque and proprietary: there's no standard way to request a stronger authentication level, no claims recording when or how you verified, and no way to reissue a token with them. Adding step-up would mean inventing a custom token protocol and having the client collect passwords and authenticator codes again mid-session. The client explains this and asks you to sign in with `--flow browser` or `--flow device`. MFA management and password changes have no console commands yet.
 
 ### Security measures
 
