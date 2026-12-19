@@ -405,19 +405,13 @@ public sealed class StepUpTests
 
         await LoginAsync(otherEmail);
         using var otherHistory = await client.GetAsync(history);
-        otherHistory.EnsureSuccessStatusCode();
-        var otherEntries = (await otherHistory.Content.ReadFromJsonAsync<JsonElement[]>())!;
-        Assert.Equal("Identity API (bearer token)", Assert.Single(otherEntries).GetProperty("client").GetString());
+        Assert.Equal(HttpStatusCode.Unauthorized, otherHistory.StatusCode);
 
+        // Identity API bearer tokens can't carry a step-up, so they can't read sign-in history.
         var token = await LoginAsync(Email);
-        using var result = await client.GetAsync(history);
-        result.EnsureSuccessStatusCode();
-        Assert.True(result.Headers.CacheControl?.NoStore);
-        var entries = (await result.Content.ReadFromJsonAsync<JsonElement[]>())!;
-        Assert.Equal(new (string?, string?)[] { ("Identity API (bearer token)", "Password"), ("Web app", "Password") },
-            entries.Select(entry => (entry.GetProperty("client").GetString(), entry.GetProperty("method").GetString())));
-        Assert.All(entries, entry => Assert.Equal("Succeeded", entry.GetProperty("outcome").GetString()));
-        Assert.All(entries, entry => Assert.Equal(app.Clock.GetUtcNow(), entry.GetProperty("time").GetDateTimeOffset()));
+        await AssertStepUpRequiredAsync(client, token.AccessToken);
+        using var status200 = await client.GetAsync(status);
+        Assert.True(status200.Headers.CacheControl?.NoStore);
 
         app.Clock.Advance(TimeSpan.FromSeconds(token.ExpiresIn));
         using var expired = await client.GetAsync(status);
@@ -589,7 +583,7 @@ public sealed class StepUpTests
             ("decision", "approve"));
         Assert.Equal("/connect/verify?status=approved", Redirect(approved));
         var tokens = await PollAsync(HttpStatusCode.OK);
-        await AssertHistoryAsync(client, tokens.GetProperty("access_token").GetString()!, "DeviceFlow");
+        await AssertStepUpRequiredAsync(client, tokens.GetProperty("access_token").GetString()!);
 
         var refreshToken = tokens.GetProperty("refresh_token").GetString()!;
         var refreshed = await OidcAsync(client, "/connect/token", HttpStatusCode.OK,
@@ -699,7 +693,7 @@ public sealed class StepUpTests
         Assert.Equal("invalid_grant", wrongVerifier.GetProperty("error").GetString());
         var code = await GetCodeAsync();
         var tokens = await RedeemAsync(code, verifier, HttpStatusCode.OK);
-        await AssertHistoryAsync(client, tokens.GetProperty("access_token").GetString()!, "BrowserFlow");
+        await AssertStepUpRequiredAsync(client, tokens.GetProperty("access_token").GetString()!);
         var replay = await RedeemAsync(code, verifier, HttpStatusCode.BadRequest);
         Assert.Equal("invalid_grant", replay.GetProperty("error").GetString());
     }
@@ -754,6 +748,91 @@ public sealed class StepUpTests
         Assert.Equal(HttpStatusCode.Unauthorized, await StatusAsync());
         // Revoking again succeeds, so a repeated logout doesn't fail (RFC 7009).
         Assert.Equal(HttpStatusCode.OK, await RevokeAsync(refreshToken, "refresh_token"));
+    }
+
+    [Fact]
+    public async Task OidcClientsStepUpThroughTheWebPageToReadSignInHistory()
+    {
+        const string redirectUri = "http://127.0.0.1:43123/callback";
+        using var app = new SampleApp();
+        using var browser = await SignInAsync(app);
+        using var client = CreateApiClient(app);
+        await using (var scope = app.Services.CreateAsyncScope())
+        {
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            Assert.True((await users.CreateAsync(new ApplicationUser
+            {
+                UserName = "other@example.test", Email = "other@example.test", EmailConfirmed = true
+            }, Password)).Succeeded);
+        }
+        using var otherLogin = await client.PostAsJsonAsync("/api/identity/login",
+            new { Email = "other@example.test", Password });
+        otherLogin.EnsureSuccessStatusCode();
+
+        // Browser flow: acr_values sends the user through the web step-up page and back to the authorization request.
+        var verifier = Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
+        var parameters = new Dictionary<string, string>
+        {
+            ["client_id"] = ClientId, ["response_type"] = "code", ["redirect_uri"] = redirectUri,
+            ["scope"] = "openid offline_access", ["state"] = "sample-state", ["code_challenge_method"] = "S256",
+            ["code_challenge"] = Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(verifier))),
+            ["acr_values"] = RecentSignInsAcr, ["max_age"] = "300"
+        };
+        using var authorize = await browser.GetAsync(QueryHelpers.AddQueryString("/connect/authorize",
+            parameters.Select(pair => KeyValuePair.Create(pair.Key, (string?)pair.Value))));
+        var stepUp = Redirect(authorize);
+        Assert.StartsWith(Manage + "StepUp/recent-sign-ins?returnUrl=", stepUp);
+        using var verified = await VerifyAsync(browser, stepUp[(Manage + "StepUp/").Length..]);
+        var resumed = Redirect(verified);
+        Assert.StartsWith("/connect/authorize?", resumed);
+        using var consent = await browser.GetAsync(resumed);
+        Assert.StartsWith("/connect/consent?", Redirect(consent));
+        using var approved = await PostAsync(browser, "/connect/authorize",
+            [.. parameters.Select(pair => (pair.Key, pair.Value)), ("decision", "approve")]);
+        var code = QueryHelpers.ParseQuery(approved.Headers.Location!.Query)["code"].ToString();
+        var browserTokens = await OidcAsync(client, "/connect/token", HttpStatusCode.OK,
+            ("grant_type", "authorization_code"), ("code", code), ("redirect_uri", redirectUri),
+            ("client_id", ClientId), ("code_verifier", verifier));
+        var browserToken = browserTokens.GetProperty("access_token").GetString()!;
+        await AssertHistoryAsync(client, browserToken, "BrowserFlow");
+        Assert.DoesNotContain(await GetHistoryAsync(client, browserToken),
+            entry => entry.GetProperty("client").GetString() == "Identity API (bearer token)");
+
+        // Refreshing doesn't extend a step-up.
+        var refreshed = await OidcAsync(client, "/connect/token", HttpStatusCode.OK, ("grant_type", "refresh_token"),
+            ("refresh_token", browserTokens.GetProperty("refresh_token").GetString()!), ("client_id", ClientId));
+        await AssertStepUpRequiredAsync(client, refreshed.GetProperty("access_token").GetString()!);
+
+        // Device flow: once the verification expires, approval requires stepping up again.
+        app.Clock.Advance(TimeSpan.FromMinutes(5));
+        await AssertStepUpRequiredAsync(client, browserToken);
+        var device = await OidcAsync(client, "/connect/device", HttpStatusCode.OK, ("client_id", ClientId),
+            ("scope", "openid offline_access"), ("acr_values", RecentSignInsAcr), ("max_age", "300"));
+        var userCode = device.GetProperty("user_code").GetString()!;
+        var verification = "/connect/verify?user_code=" + Uri.EscapeDataString(userCode);
+        using var page = await browser.GetAsync(verification);
+        stepUp = Redirect(page);
+        Assert.StartsWith(Manage + "StepUp/recent-sign-ins?returnUrl=", stepUp);
+        using var deviceVerified = await VerifyAsync(browser, stepUp[(Manage + "StepUp/").Length..]);
+        Assert.Equal(verification, Redirect(deviceVerified));
+        using var approval = await browser.GetAsync(verification);
+        Assert.Contains("ASP.NET Core auth sample CLI", await approval.Content.ReadAsStringAsync());
+        using var deviceApproved = await PostAsync(browser, "/connect/verify/decision", ("user_code", userCode),
+            ("decision", "approve"));
+        Assert.Equal("/connect/verify?status=approved", Redirect(deviceApproved));
+        var deviceTokens = await OidcAsync(client, "/connect/token", HttpStatusCode.OK,
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("device_code", device.GetProperty("device_code").GetString()!), ("client_id", ClientId));
+        var deviceToken = deviceTokens.GetProperty("access_token").GetString()!;
+        await AssertHistoryAsync(client, deviceToken, "DeviceFlow");
+
+        // A password or MFA change (a new security stamp) cancels the step-up, as it does for web grants.
+        await using (var scope = app.Services.CreateAsyncScope())
+        {
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            Assert.True((await users.UpdateSecurityStampAsync((await users.FindByEmailAsync(Email))!)).Succeeded);
+        }
+        await AssertStepUpRequiredAsync(client, deviceToken);
     }
 
     private const string ClientId = "auth-sample-cli";
@@ -818,15 +897,36 @@ public sealed class StepUpTests
 
     private static async Task AssertHistoryAsync(HttpClient client, string accessToken, string method)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, "/api/auth/login-history");
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-        using var response = await client.SendAsync(request);
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        var latest = (await response.Content.ReadFromJsonAsync<JsonElement[]>())![0];
+        var latest = (await GetHistoryAsync(client, accessToken))[0];
         Assert.Equal("Succeeded", latest.GetProperty("outcome").GetString());
         Assert.Equal(method, latest.GetProperty("method").GetString());
         Assert.Equal("ASP.NET Core auth sample CLI", latest.GetProperty("client").GetString());
     }
+
+    private static async Task<JsonElement[]> GetHistoryAsync(HttpClient client, string accessToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/api/auth/login-history");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        using var response = await client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        return (await response.Content.ReadFromJsonAsync<JsonElement[]>())!;
+    }
+
+    // The RFC 9470 challenge a client sees when its token lacks a fresh sign-in activity step-up.
+    private static async Task AssertStepUpRequiredAsync(HttpClient client, string accessToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/api/auth/login-history");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        using var response = await client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
+        var challenge = Assert.Single(response.Headers.WwwAuthenticate);
+        Assert.Equal("Bearer", challenge.Scheme);
+        Assert.Contains("error=\"insufficient_user_authentication\"", challenge.Parameter);
+        Assert.Contains($"acr_values=\"{RecentSignInsAcr}\"", challenge.Parameter);
+        Assert.Contains("max_age=300", challenge.Parameter);
+    }
+
+    private const string RecentSignInsAcr = "urn:aspnetcore-auth-sample:step-up:recent-sign-ins";
 
     private static string Base64UrlEncode(byte[] bytes) => WebEncoders.Base64UrlEncode(bytes);
 

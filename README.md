@@ -47,7 +47,7 @@ Protected pages declare an authorization policy rather than embedding their own 
 
 **Scope:** This is a single-instance sample. Grants and passkey challenges are held in memory and are lost on restart; sign-in activity is stored in the database. A multi-instance deployment needs shared state with atomic consumption, as well as shared Data Protection keys. The activity page is not a tamper-proof audit log. Grants are bound to the sign-in ticket, not to a device; a copied active ticket is not a separate session. Users without a working authenticator or an unused recovery code need a separate recovery process. The password-change grant authorizes a specific attempt, not an approved payload; a payment or transfer approval would also need to bind the exact amount, beneficiary, and other material details. The template's on-screen email confirmation is for local demos only.
 
-For the terminology, see [OAuth step-up authentication and freshness (RFC 9470)](https://www.rfc-editor.org/rfc/rfc9470.html) and the [OWASP Transaction Authorization Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Transaction_Authorization_Cheat_Sheet.html). The sample implements local Identity policies, not the OAuth protocol.
+For the terminology, see [OAuth step-up authentication and freshness (RFC 9470)](https://www.rfc-editor.org/rfc/rfc9470.html) and the [OWASP Transaction Authorization Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Transaction_Authorization_Cheat_Sheet.html). The web pages implement local Identity policies; the console client's step-up uses the RFC 9470 challenge (see [Step-up from the console client](#step-up-from-the-console-client)).
 
 ## Integration tests
 
@@ -88,13 +88,26 @@ The executable is named `client`. Run `client --help` or `client login --help` t
 
 The `browser` and `device` flows use [OpenIddict](https://documentation.openiddict.com/) as an OpenID Connect server in the same app ([`OidcAuthentication.cs`](src/AspNetCoreAuthSample/Security/OidcAuthentication.cs)). Sign-in happens through the existing Identity pages. The client is registered at startup as a public native client, `auth-sample-cli`, that must use PKCE. Its loopback redirect URI matches any port.
 
-The `/api/auth/status` and `/api/auth/login-history` endpoints ([`ConsoleAuthenticationEndpoints.cs`](src/AspNetCoreAuthSample/Security/ConsoleAuthenticationEndpoints.cs)) accept Identity bearer tokens or OpenIddict access tokens, not browser cookies. Status checks the session with the server, and both commands try one refresh if the access token has expired or is rejected. Each flow refreshes through its own endpoint, and OpenIddict issues a new refresh token each time. Refresh fails after the account's security stamp changes (for example, after a password change) or while the account is locked out. History returns the same sign-in activity as the web page, with stable identifiers for the result and method. The browser history page still requires step-up; the API requires a valid token but does not yet require step-up.
+The `/api/auth/status` and `/api/auth/login-history` endpoints ([`ConsoleAuthenticationEndpoints.cs`](src/AspNetCoreAuthSample/Security/ConsoleAuthenticationEndpoints.cs)) accept Identity bearer tokens or OpenIddict access tokens, not browser cookies. Status checks the session with the server, and both commands try one refresh if the access token has expired or is rejected. Each flow refreshes through its own endpoint, and OpenIddict issues a new refresh token each time. Refresh fails after the account's security stamp changes (for example, after a password change) or while the account is locked out. History returns the same sign-in activity as the web page, with stable identifiers for the result and method, and requires the same single-factor step-up as the web page (see [Step-up from the console client](#step-up-from-the-console-client)).
 
 Sign-in activity ([`SignInActivity.cs`](src/AspNetCoreAuthSample/Security/SignInActivity.cs)) is recorded by a custom `SignInManager` ([`AuditingSignInManager.cs`](src/AspNetCoreAuthSample/Security/AuditingSignInManager.cs)) for web and Identity API sign-ins, which both call it, and by the OpenIddict endpoints for the `browser` and `device` flows. A console sign-in succeeds when the client first redeems its authorization or device code; approving or denying on the approval page and a redemption blocked by lockout are recorded too. A browser or device sign-in usually also adds a web app entry, because you sign in to the site to approve it.
 
 `logout` deletes the local session. For the `browser` and `device` flows, it first revokes the refresh and access tokens at OpenIddict's `/connect/revoke` endpoint ([RFC 7009](https://www.rfc-editor.org/rfc/rfc7009.html)); if revocation fails, the local session is kept so you can try again. The API checks each OpenIddict access token's database entry, so a revoked token stops working immediately rather than when it expires. Identity API tokens from the `password` flow can't be revoked: after `logout`, a copied access token stays valid until it expires, and a copied refresh token works until it expires or the account's security stamp changes.
 
-In the client, each flow is in its own file under [`Flows`](src/AspNetCoreAuthSample.Client/Flows): `BrowserFlow`, `LoopbackCallbackListener`, `DeviceCodeFlow`, `PasswordFlow`, and `OpenIdConnect` for the shared refresh and revocation requests. [`SampleClient.cs`](src/AspNetCoreAuthSample.Client/SampleClient.cs) chooses a flow, stores the session, and calls the API. JSON uses the System.Text.Json source generator, so the client is ready for trimming and native AOT.
+In the client, each flow is in its own file under [`Flows`](src/AspNetCoreAuthSample.Client/Flows): `BrowserFlow`, `LoopbackCallbackListener`, `DeviceCodeFlow`, `PasswordFlow`, `StepUpChallenge`, and `OpenIdConnect` for the shared refresh and revocation requests. [`SampleClient.cs`](src/AspNetCoreAuthSample.Client/SampleClient.cs) chooses a flow, stores the session, and calls the API. JSON uses the System.Text.Json source generator, so the client is ready for trimming and native AOT.
+
+### Step-up from the console client
+
+`auth login-history` requires the same verification as the web **Recent sign-in activity** page: an authenticator code or password within the last five minutes. The API and client use [OAuth 2.0 Step-Up Authentication Challenge (RFC 9470)](https://www.rfc-editor.org/rfc/rfc9470.html), and the server reuses the web step-up page ([`OidcStepUp.cs`](src/AspNetCoreAuthSample/Security/OidcStepUp.cs)):
+
+1. If the access token doesn't show a recent verification, the API returns `401` with `WWW-Authenticate: Bearer error="insufficient_user_authentication", acr_values="urn:aspnetcore-auth-sample:step-up:recent-sign-ins", max_age=300`.
+2. The client prints "This command requires you to verify your identity again" and signs in again with the session's flow, adding `acr_values` and `max_age` to the authorization or device request.
+3. The server sends you to the web step-up page before the approval page. If you verified in the web app within the last five minutes, that verification counts and you go straight to approval.
+4. The new access token carries `acr` and `auth_time` claims. The client saves the new session, revokes the old tokens, and retries the request once.
+
+The API accepts a stepped-up token for five minutes after verification, and only while the account's security stamp is unchanged and the account isn't locked out. Refreshing a token drops the step-up claims, so a refresh can't extend it. Within five minutes, later calls don't prompt again.
+
+The `password` flow can't step up yet: the client tells you to sign in with `--flow browser` or `--flow device`. MFA management and password changes have no console commands yet.
 
 ### Security measures
 
@@ -111,7 +124,7 @@ This is a local demo. Identity API tokens are opaque and proprietary; OpenIddict
 - Persistent signing and encryption certificates. OpenIddict uses development certificates, which it creates in your user certificate store, and the app refuses to start outside Development without persistent certificates.
 - Protected token storage. The client stores one session in `AspNetCoreAuthSample/client-session.json` under your local application data directory. The file is not encrypted or bound to the device, so anyone who obtains a valid token can use it until it expires or is revoked. Use the OS credential store, and consider sender-constrained tokens such as [DPoP](#key-bound-tokens-with-dpop).
 - Rate limits on the token, device, verification, and Identity login endpoints. Lockout limits password guessing per account, and device user codes are long random values, but nothing limits request volume.
-- Stronger checks before approving a device, such as step-up authentication.
+- Stronger checks before approving a device for sign-ins that don't request step-up.
 
 To remove the local session, run `client logout`.
 

@@ -38,6 +38,7 @@ internal static class OidcAuthentication
                     .AllowDeviceAuthorizationFlow()
                     .AllowRefreshTokenFlow();
                 options.RegisterScopes(Scopes.OpenId, Scopes.Profile, Scopes.OfflineAccess);
+                OidcStepUp.CarryDeviceStepUpRequests(options);
 
                 if (!environment.IsDevelopment())
                 {
@@ -95,7 +96,7 @@ internal static class OidcAuthentication
 
     private static async Task<IResult> AuthorizeAsync(HttpContext context, ICsrfProtection csrf,
         UserManager<ApplicationUser> users, SignInManager<ApplicationUser> signIn, SignInActivity activity,
-        IOpenIddictApplicationManager applications)
+        IOpenIddictApplicationManager applications, StepUpGrants grants, TimeProvider clock)
     {
         var request = context.GetOpenIddictServerRequest()
             ?? throw new InvalidOperationException("The OpenID Connect request cannot be retrieved.");
@@ -121,15 +122,35 @@ internal static class OidcAuthentication
         {
             return Forbid(Errors.ConsentRequired, "The user must approve the sign-in.");
         }
-        if (!HttpMethods.IsPost(context.Request.Method))
+        var isDecision = HttpMethods.IsPost(context.Request.Method);
+        if (isDecision && !(await csrf.ValidateAsync(context)).IsAllowed)
+        {
+            return TypedResults.BadRequest();
+        }
+
+        // A client that asks for step-up (acr_values) gets it through the web app's step-up page, which returns
+        // here. A verification older than max_age doesn't count.
+        OidcStepUp.Verification? verification = null;
+        if (OidcStepUp.GetPurpose(request.GetAcrValues()) is { } purpose)
+        {
+            var verifiedAt = await grants.GetVerificationTimeAsync(context, purpose);
+            if (verifiedAt is null ||
+                request.MaxAge is { } maxAge && clock.GetUtcNow() - verifiedAt > TimeSpan.FromSeconds(maxAge))
+            {
+                var parameters = isDecision
+                    ? QueryString.Create(context.Request.Form.Where(field => field.Key != "decision"))
+                    : context.Request.QueryString;
+                return TypedResults.LocalRedirect(
+                    AccountStepUpChallenge.BuildUrl(context, purpose, "/connect/authorize" + parameters));
+            }
+            verification = new(purpose, verifiedAt.Value);
+        }
+
+        if (!isDecision)
         {
             // OpenIddict has already validated the client and redirect URI. The approval page posts the same
             // parameters back here with the user's decision.
             return TypedResults.LocalRedirect($"~{ConsentPath}{context.Request.QueryString}");
-        }
-        if (!(await csrf.ValidateAsync(context)).IsAllowed)
-        {
-            return TypedResults.BadRequest();
         }
         if ((string?)request["decision"] != "approve")
         {
@@ -138,7 +159,7 @@ internal static class OidcAuthentication
             return Forbid(Errors.AccessDenied, "The user denied the sign-in.");
         }
 
-        return TypedResults.SignIn(await CreatePrincipalAsync(signIn, user, request.GetScopes()),
+        return TypedResults.SignIn(await CreatePrincipalAsync(signIn, user, request.GetScopes(), verification),
             authenticationScheme: OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
     }
 
@@ -174,13 +195,17 @@ internal static class OidcAuthentication
             return Forbid(Errors.InvalidGrant, "The token is no longer valid.");
         }
 
-        return TypedResults.SignIn(await CreatePrincipalAsync(signIn, user!, result.Principal!.GetScopes()),
+        // Authorization and device codes carry the user's step-up verification into the first tokens; refreshes drop it.
+        var verification = request.IsRefreshTokenGrantType() ? null : OidcStepUp.Read(result.Principal!);
+        return TypedResults.SignIn(
+            await CreatePrincipalAsync(signIn, user!, result.Principal!.GetScopes(), verification),
             authenticationScheme: OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
     }
 
     private static async Task<IResult> DecideDeviceRequestAsync(HttpContext context, ICsrfProtection csrf,
         UserManager<ApplicationUser> users, SignInManager<ApplicationUser> signIn, SignInActivity activity,
-        IOpenIddictApplicationManager applications, [FromForm] string? decision)
+        IOpenIddictApplicationManager applications, StepUpGrants grants, [FromForm] string? decision,
+        [FromForm(Name = "user_code")] string? userCode)
     {
         if (!(await csrf.ValidateAsync(context)).IsAllowed)
         {
@@ -206,7 +231,21 @@ internal static class OidcAuthentication
                 [OpenIddictServerAspNetCoreDefaults.AuthenticationScheme]);
         }
 
-        return TypedResults.SignIn(await CreatePrincipalAsync(signIn, user, result.Principal.GetScopes()),
+        // The verification page already sent the user through step-up if the device asked for it; check again in
+        // case that verification has since expired.
+        OidcStepUp.Verification? verification = null;
+        if (OidcStepUp.GetRequestedPurpose(result.Principal) is { } purpose)
+        {
+            if (await grants.GetVerificationTimeAsync(context, purpose) is not { } verifiedAt)
+            {
+                return TypedResults.LocalRedirect(AccountStepUpChallenge.BuildUrl(context, purpose,
+                    $"{VerificationPath}?user_code={Uri.EscapeDataString(userCode ?? "")}"));
+            }
+            verification = new(purpose, verifiedAt);
+        }
+
+        return TypedResults.SignIn(
+            await CreatePrincipalAsync(signIn, user, result.Principal.GetScopes(), verification),
             new AuthenticationProperties { RedirectUri = $"{VerificationPath}?status=approved" },
             OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
     }
@@ -217,7 +256,7 @@ internal static class OidcAuthentication
             : clientId ?? "Unknown client";
 
     private static async Task<ClaimsPrincipal> CreatePrincipalAsync(SignInManager<ApplicationUser> signIn,
-        ApplicationUser user, IEnumerable<string> scopes)
+        ApplicationUser user, IEnumerable<string> scopes, OidcStepUp.Verification? verification = null)
     {
         // Keep Identity's user ID and security stamp claims for token refresh checks. They have no
         // destination, so OpenIddict stores them only in codes and refresh tokens, not access tokens.
@@ -227,10 +266,19 @@ internal static class OidcAuthentication
         identity.SetClaim(Claims.Subject, await signIn.UserManager.GetUserIdAsync(user))
             .SetClaim(Claims.Name, await signIn.UserManager.GetUserNameAsync(user));
         identity.SetScopes(scopes);
+        if (verification is not null)
+        {
+            OidcStepUp.AddClaims(identity, verification);
+        }
+        var securityStamp = signIn.Options.ClaimsIdentity.SecurityStampClaimType;
         identity.SetDestinations(claim => claim.Type switch
         {
             Claims.Subject => [Destinations.AccessToken, Destinations.IdentityToken],
             Claims.Name when identity.HasScope(Scopes.Profile) => [Destinations.AccessToken, Destinations.IdentityToken],
+            OidcStepUp.AcrClaim or OidcStepUp.AuthTimeClaim => [Destinations.AccessToken, Destinations.IdentityToken],
+            // A stepped-up access token carries the stamp so the API can reject it after a password or MFA change.
+            // Access tokens are encrypted, so only this app can read it.
+            _ when claim.Type == securityStamp && verification is not null => [Destinations.AccessToken],
             _ => []
         });
         return new ClaimsPrincipal(identity);

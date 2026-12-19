@@ -43,6 +43,10 @@
     [SupplyParameterFromQuery]
     private string? Method { get; set; }
 
+    // A pending sign-in for an app (OpenID Connect) that asked for recent verification.
+    [SupplyParameterFromQuery]
+    private string? ReturnUrl { get; set; }
+
     [CascadingParameter]
     private HttpContext HttpContext { get; set; } = default!;
 
@@ -61,6 +65,8 @@
 
     private string VerificationDescription => purpose switch
     {
+        _ when AccountStepUpChallenge.IsOidcReturnUrl(ReturnUrl) =>
+            "An app you're signing in to asks you to verify your identity. After verifying, you'll return to the sign-in.",
         StepUpPurpose.PasswordChange => "Verify your identity to authorize one password change within five minutes.",
         StepUpPurpose.RecentSignIns => "Verify your identity to view recent sign-in activity for the next five minutes.",
         StepUpPurpose.Credentials => "Verify your identity to manage sign-in credentials for the next five minutes.",
@@ -200,6 +206,11 @@
         if (operationId is { } id)
         {
             RedirectManager.RedirectTo("Account/Manage/ChangePassword", new() { ["operation"] = id.ToString("N") });
+            return;
+        }
+        if (AccountStepUpChallenge.IsOidcReturnUrl(ReturnUrl))
+        {
+            RedirectManager.RedirectTo(ReturnUrl);
             return;
         }
         RedirectManager.RedirectTo(purpose switch

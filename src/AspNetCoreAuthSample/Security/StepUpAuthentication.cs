@@ -67,7 +67,7 @@ internal sealed class StepUpGrants(
     SignInManager<ApplicationUser> signInManager,
     UserManager<ApplicationUser> userManager)
 {
-    private static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(5);
+    internal static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(5);
 
     internal async Task<Guid?> IssueAsync(HttpContext context, ApplicationUser verifiedUser, StepUpPurpose purpose)
     {
@@ -88,11 +88,13 @@ internal sealed class StepUpGrants(
     private async Task<Guid?> IssueAsync(string sessionId, ApplicationUser verifiedUser, StepUpPurpose purpose)
     {
         Guid? operationId = purpose == StepUpPurpose.PasswordChange ? Guid.NewGuid() : null;
+        var now = clock.GetUtcNow();
         var grant = new Grant(
             verifiedUser.Id,
             await userManager.GetSecurityStampAsync(verifiedUser),
             await userManager.GetTwoFactorEnabledAsync(verifiedUser),
-            clock.GetUtcNow() + Lifetime);
+            now,
+            now + Lifetime);
         cache.Set((sessionId, purpose, operationId), grant, Lifetime);
         return operationId;
     }
@@ -109,11 +111,24 @@ internal sealed class StepUpGrants(
             operationId = parsed;
         }
 
+        return await GetValidGrantAsync(context, purpose, operationId) is { } grant &&
+            (consume ? grant.TryConsume() : !grant.IsConsumed);
+    }
+
+    // When the current browser session last verified for this purpose, if that verification still counts. Lets
+    // the authorization server tell a client how recently the user stepped up.
+    internal async Task<DateTimeOffset?> GetVerificationTimeAsync(HttpContext context, StepUpPurpose purpose) =>
+        purpose == StepUpPurpose.PasswordChange
+            ? throw new ArgumentException("Operation-bound grants are claimed by their operation.", nameof(purpose))
+            : (await GetValidGrantAsync(context, purpose, operationId: null))?.IssuedAt;
+
+    private async Task<Grant?> GetValidGrantAsync(HttpContext context, StepUpPurpose purpose, Guid? operationId)
+    {
         var ticket = await context.AuthenticateAsync(IdentityConstants.ApplicationScheme);
         if (GetSessionId(ticket) is not { } sessionId ||
             !cache.TryGetValue((sessionId, purpose, operationId), out Grant? grant) || grant is null)
         {
-            return false;
+            return null;
         }
 
         var user = await signInManager.ValidateSecurityStampAsync(ticket.Principal);
@@ -123,16 +138,17 @@ internal sealed class StepUpGrants(
             (userManager.SupportsUserLockout && await userManager.IsLockedOutAsync(user)) ||
             clock.GetUtcNow() >= grant.ExpiresAt)
         {
-            return false;
+            return null;
         }
 
-        return consume ? grant.TryConsume() : !grant.IsConsumed;
+        return grant;
     }
 
     internal static string? GetSessionId(AuthenticateResult ticket) =>
         ticket.Properties?.GetString(StepUpAuthentication.SessionIdKey);
 
-    private sealed record Grant(string UserId, string SecurityStamp, bool TwoFactorEnabled, DateTimeOffset ExpiresAt)
+    private sealed record Grant(string UserId, string SecurityStamp, bool TwoFactorEnabled, DateTimeOffset IssuedAt,
+        DateTimeOffset ExpiresAt)
     {
         private int consumed;
         internal bool IsConsumed => Volatile.Read(ref consumed) != 0;

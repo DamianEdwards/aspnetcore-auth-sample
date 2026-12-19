@@ -11,7 +11,8 @@ internal static class BrowserFlow
 {
     private static readonly TimeSpan Timeout = TimeSpan.FromMinutes(5);
 
-    internal static async Task<Tokens> LoginAsync(HttpClient http, Uri server, CancellationToken cancellationToken)
+    internal static async Task<Tokens> LoginAsync(HttpClient http, Uri server, CancellationToken cancellationToken,
+        StepUpChallenge? stepUp = null)
     {
         using var listener = new LoopbackCallbackListener();
         var verifier = Base64Url.EncodeToString(RandomNumberGenerator.GetBytes(32));
@@ -21,9 +22,11 @@ internal static class BrowserFlow
             ("client_id", OpenIdConnect.ClientId), ("response_type", "code"), ("redirect_uri", listener.RedirectUri),
             ("scope", OpenIdConnect.Scopes), ("state", state), ("code_challenge_method", "S256"),
             ("code_challenge", Base64Url.EncodeToString(SHA256.HashData(Encoding.ASCII.GetBytes(verifier))))
-        }.Select(pair => $"{pair.Item1}={Uri.EscapeDataString(pair.Item2)}")));
+        }.Concat(stepUp?.RequestParameters ?? []).Select(pair => $"{pair.Item1}={Uri.EscapeDataString(pair.Item2)}")));
 
-        Console.WriteLine("Opening your browser to sign in. If it doesn't open, visit:");
+        Console.WriteLine(stepUp is null
+            ? "Opening your browser to sign in. If it doesn't open, visit:"
+            : "Opening your browser to verify your identity. If it doesn't open, visit:");
         Console.WriteLine(authorizeUri.AbsoluteUri);
         try
         {

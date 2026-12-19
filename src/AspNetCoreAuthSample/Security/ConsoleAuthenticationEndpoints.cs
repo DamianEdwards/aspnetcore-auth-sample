@@ -52,7 +52,8 @@ internal static class ConsoleAuthenticationEndpoints
         });
 
         auth.MapGet("/status", () => TypedResults.NoContent());
-        auth.MapGet("/login-history", GetLoginHistory);
+        // Matches the web page's single-factor step-up; see OidcStepUp.
+        auth.MapGet("/login-history", GetLoginHistory).RequireStepUp(StepUpPurpose.RecentSignIns);
     }
 
     private static async Task<IResult> GetLoginHistory(ClaimsPrincipal principal, UserManager<ApplicationUser> users,

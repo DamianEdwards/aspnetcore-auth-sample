@@ -199,20 +199,51 @@ internal sealed class SampleClient(Uri server, SessionStore sessions, HttpClient
 
     internal sealed record LoginHistoryEntry(DateTimeOffset Time, string Outcome, string Method, string Client);
 
+    // Refreshes an expired or rejected access token, and steps up when the API asks for a more recent verification
+    // (RFC 9470). Each happens at most once per command.
     private async Task<(HttpResponseMessage Response, Session Session)> GetAuthenticatedAsync(string path,
         CancellationToken cancellationToken)
     {
         var session = await sessions.LoadAsync(server, cancellationToken);
-        if (session.ExpiresAt > DateTimeOffset.UtcNow)
+        var refreshed = false;
+        var steppedUp = false;
+        if (session.ExpiresAt <= DateTimeOffset.UtcNow)
+        {
+            session = await RefreshAsync(session, cancellationToken);
+            refreshed = true;
+        }
+
+        while (true)
         {
             var response = await SendAsync(path, session.AccessToken, cancellationToken);
             if (response.StatusCode != HttpStatusCode.Unauthorized)
             {
                 return (response, session);
             }
-            response.Dispose();
-        }
 
+            var challenge = StepUpChallenge.From(response);
+            response.Dispose();
+            if (challenge is not null && !steppedUp)
+            {
+                session = await StepUpAsync(session, challenge, cancellationToken);
+                steppedUp = true;
+            }
+            else if (challenge is null && !refreshed)
+            {
+                session = await RefreshAsync(session, cancellationToken);
+                refreshed = true;
+            }
+            else
+            {
+                throw new ClientException(challenge is null
+                    ? "The server rejected the session. Run client login."
+                    : "The server still requires you to verify your identity. Try again.");
+            }
+        }
+    }
+
+    private async Task<Session> RefreshAsync(Session session, CancellationToken cancellationToken)
+    {
         // Each flow refreshes through the endpoint that issued its tokens.
         var tokens = session.Flow == LoginFlows.Password
             ? await PasswordFlow.RefreshAsync(http, session.RefreshToken, cancellationToken)
@@ -222,13 +253,40 @@ internal sealed class SampleClient(Uri server, SessionStore sessions, HttpClient
             AccessToken = tokens.AccessToken, RefreshToken = tokens.RefreshToken, ExpiresAt = tokens.ExpiresAt
         };
         await sessions.SaveAsync(renewed);
-        var retried = await SendAsync(path, renewed.AccessToken, cancellationToken);
-        if (retried.StatusCode == HttpStatusCode.Unauthorized)
+        return renewed;
+    }
+
+    // Signs in again through the session's flow, asking the server for the verification the API requires. The
+    // new tokens replace the session; their step-up claims expire on their own, and refreshing drops them.
+    private async Task<Session> StepUpAsync(Session session, StepUpChallenge challenge,
+        CancellationToken cancellationToken)
+    {
+        if (session.Flow == LoginFlows.Password)
         {
-            retried.Dispose();
-            throw new ClientException("The server rejected the session. Run client login.");
+            throw new ClientException("This command requires you to verify your identity again, which the password " +
+                "flow doesn't support yet. Sign in with client login --flow browser or --flow device.");
         }
-        return (retried, renewed);
+
+        Console.WriteLine("This command requires you to verify your identity again.");
+        var tokens = session.Flow == LoginFlows.Browser
+            ? await BrowserFlow.LoginAsync(http, server, cancellationToken, challenge)
+            : await DeviceCodeFlow.LoginAsync(http, cancellationToken, challenge);
+        var steppedUp = session with
+        {
+            AccessToken = tokens.AccessToken, RefreshToken = tokens.RefreshToken, ExpiresAt = tokens.ExpiresAt
+        };
+        await sessions.SaveAsync(steppedUp);
+
+        // Revoke the replaced tokens rather than leave a second session active. If this fails, they still expire.
+        try
+        {
+            await OpenIdConnect.RevokeAsync(http, session.RefreshToken, "refresh_token", cancellationToken);
+            await OpenIdConnect.RevokeAsync(http, session.AccessToken, "access_token", cancellationToken);
+        }
+        catch (Exception error) when (error is ClientException or HttpRequestException)
+        {
+        }
+        return steppedUp;
     }
 
     private async Task<HttpResponseMessage> SendAsync(string path, string accessToken, CancellationToken cancellationToken)

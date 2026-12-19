@@ -7,10 +7,11 @@ namespace AspNetCoreAuthSample.Client.Flows;
 // OAuth 2.0 device authorization grant (RFC 8628).
 internal static class DeviceCodeFlow
 {
-    internal static async Task<Tokens> LoginAsync(HttpClient http, CancellationToken cancellationToken)
+    internal static async Task<Tokens> LoginAsync(HttpClient http, CancellationToken cancellationToken,
+        StepUpChallenge? stepUp = null)
     {
         using var response = await OpenIdConnect.PostFormAsync(http, "/connect/device", cancellationToken,
-            ("client_id", OpenIdConnect.ClientId), ("scope", OpenIdConnect.Scopes));
+            [("client_id", OpenIdConnect.ClientId), ("scope", OpenIdConnect.Scopes), .. stepUp?.RequestParameters ?? []]);
         if (!response.IsSuccessStatusCode)
         {
             throw await TokenResponses.OAuthFailureAsync(response, "Device authorization", cancellationToken);
@@ -23,7 +24,7 @@ internal static class DeviceCodeFlow
             throw new JsonException("Missing device authorization response.");
         }
 
-        Console.WriteLine($"To sign in, open {device.VerificationUri.AbsoluteUri} on any device and enter this code: {device.UserCode}");
+        Console.WriteLine($"To {(stepUp is null ? "sign in" : "verify your identity")}, open {device.VerificationUri.AbsoluteUri} on any device and enter this code: {device.UserCode}");
         if (device.VerificationUriComplete is { } complete)
         {
             Console.WriteLine($"Or open this link, which includes the code: {complete.AbsoluteUri}");
