@@ -16,6 +16,7 @@ namespace AspNetCoreAuthSample.Security;
 internal static class OidcAuthentication
 {
     internal const string ConsoleClientId = "auth-sample-cli";
+    internal const string ConsentPath = "/connect/consent";
     internal const string VerificationPath = "/connect/verify";
     internal const string VerificationDecisionPath = "/connect/verify/decision";
 
@@ -73,7 +74,9 @@ internal static class OidcAuthentication
             return await next(context);
         });
 
-        connect.MapMethods("/authorize", [HttpMethods.Get, HttpMethods.Post], AuthorizeAsync);
+        connect.MapMethods("/authorize", [HttpMethods.Get, HttpMethods.Post], AuthorizeAsync)
+            // OpenIddict reads the approval form before endpoint filters run; validate explicitly in the handler.
+            .DisableAntiforgery();
         connect.MapPost("/token", ExchangeAsync);
         connect.MapPost("/verify/decision", DecideDeviceRequestAsync)
             .RequireAuthorization()
@@ -81,8 +84,18 @@ internal static class OidcAuthentication
             .DisableAntiforgery();
     }
 
-    private static async Task<IResult> AuthorizeAsync(HttpContext context, UserManager<ApplicationUser> users,
-        SignInManager<ApplicationUser> signIn)
+    // Approval pages must not be cached, and must not be framed by another site to trick the user into clicking
+    // Approve (clickjacking).
+    internal static void SetApprovalPageHeaders(HttpResponse response)
+    {
+        response.Headers.CacheControl = "no-store";
+        response.Headers.XFrameOptions = "DENY";
+        response.Headers.ContentSecurityPolicy = "frame-ancestors 'none'";
+    }
+
+    private static async Task<IResult> AuthorizeAsync(HttpContext context, ICsrfProtection csrf,
+        UserManager<ApplicationUser> users, SignInManager<ApplicationUser> signIn, SignInActivity activity,
+        IOpenIddictApplicationManager applications)
     {
         var request = context.GetOpenIddictServerRequest()
             ?? throw new InvalidOperationException("The OpenID Connect request cannot be retrieved.");
@@ -102,12 +115,35 @@ internal static class OidcAuthentication
             }, [IdentityConstants.ApplicationScheme]);
         }
 
-        // The sample CLI is a first-party client, so the browser sign-in is its consent.
+        // A native client can't prove its identity: any local app can use this client ID with its own loopback
+        // listener. So every request needs the user's explicit approval, never silent issuance (RFC 8252 §8.6).
+        if (request.HasPromptValue(PromptValues.None))
+        {
+            return Forbid(Errors.ConsentRequired, "The user must approve the sign-in.");
+        }
+        if (!HttpMethods.IsPost(context.Request.Method))
+        {
+            // OpenIddict has already validated the client and redirect URI. The approval page posts the same
+            // parameters back here with the user's decision.
+            return TypedResults.LocalRedirect($"~{ConsentPath}{context.Request.QueryString}");
+        }
+        if (!(await csrf.ValidateAsync(context)).IsAllowed)
+        {
+            return TypedResults.BadRequest();
+        }
+        if ((string?)request["decision"] != "approve")
+        {
+            await activity.RecordAsync(user.Id, SignInOutcome.Denied, SignInMethod.BrowserFlow,
+                await GetClientNameAsync(applications, request.ClientId));
+            return Forbid(Errors.AccessDenied, "The user denied the sign-in.");
+        }
+
         return TypedResults.SignIn(await CreatePrincipalAsync(signIn, user, request.GetScopes()),
             authenticationScheme: OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
     }
 
-    private static async Task<IResult> ExchangeAsync(HttpContext context, SignInManager<ApplicationUser> signIn)
+    private static async Task<IResult> ExchangeAsync(HttpContext context, SignInManager<ApplicationUser> signIn,
+        SignInActivity activity, IOpenIddictApplicationManager applications)
     {
         var request = context.GetOpenIddictServerRequest()
             ?? throw new InvalidOperationException("The OpenID Connect request cannot be retrieved.");
@@ -117,21 +153,34 @@ internal static class OidcAuthentication
             return Forbid(Errors.UnsupportedGrantType, "The grant type is not supported.");
         }
 
-        // Reject the grant if the account changed (for example, a password reset) or can no longer sign in.
+        // Reject the grant if the account changed (for example, a password reset), is locked out, or can no
+        // longer sign in.
         var result = await context.AuthenticateAsync(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
-        if (result.Principal is not { } principal ||
-            await signIn.ValidateSecurityStampAsync(principal) is not { } user ||
-            !await signIn.CanSignInAsync(user))
+        var user = result.Principal is { } principal ? await signIn.ValidateSecurityStampAsync(principal) : null;
+        SignInOutcome outcome = user is null ? SignInOutcome.NotAllowed
+            : await signIn.UserManager.IsLockedOutAsync(user) ? SignInOutcome.LockedOut
+            : !await signIn.CanSignInAsync(user) ? SignInOutcome.NotAllowed
+            : SignInOutcome.Succeeded;
+
+        // The first token issuance completes a sign-in; refreshes continue an existing one and aren't recorded.
+        if (user is not null && !request.IsRefreshTokenGrantType())
+        {
+            await activity.RecordAsync(user.Id, outcome,
+                request.IsDeviceCodeGrantType() ? SignInMethod.DeviceFlow : SignInMethod.BrowserFlow,
+                await GetClientNameAsync(applications, request.ClientId));
+        }
+        if (outcome != SignInOutcome.Succeeded)
         {
             return Forbid(Errors.InvalidGrant, "The token is no longer valid.");
         }
 
-        return TypedResults.SignIn(await CreatePrincipalAsync(signIn, user, principal.GetScopes()),
+        return TypedResults.SignIn(await CreatePrincipalAsync(signIn, user!, result.Principal!.GetScopes()),
             authenticationScheme: OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
     }
 
     private static async Task<IResult> DecideDeviceRequestAsync(HttpContext context, ICsrfProtection csrf,
-        UserManager<ApplicationUser> users, SignInManager<ApplicationUser> signIn, [FromForm] string? decision)
+        UserManager<ApplicationUser> users, SignInManager<ApplicationUser> signIn, SignInActivity activity,
+        IOpenIddictApplicationManager applications, [FromForm] string? decision)
     {
         if (!(await csrf.ValidateAsync(context)).IsAllowed)
         {
@@ -151,6 +200,8 @@ internal static class OidcAuthentication
 
         if (decision != "approve")
         {
+            await activity.RecordAsync(user.Id, SignInOutcome.Denied, SignInMethod.DeviceFlow,
+                await GetClientNameAsync(applications, result.Principal.GetClaim(Claims.ClientId)));
             return TypedResults.Forbid(new AuthenticationProperties { RedirectUri = $"{VerificationPath}?status=denied" },
                 [OpenIddictServerAspNetCoreDefaults.AuthenticationScheme]);
         }
@@ -159,6 +210,11 @@ internal static class OidcAuthentication
             new AuthenticationProperties { RedirectUri = $"{VerificationPath}?status=approved" },
             OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
     }
+
+    private static async Task<string> GetClientNameAsync(IOpenIddictApplicationManager applications, string? clientId) =>
+        clientId is { Length: > 0 } && await applications.FindByClientIdAsync(clientId) is { } application
+            ? await applications.GetLocalizedDisplayNameAsync(application) ?? clientId
+            : clientId ?? "Unknown client";
 
     private static async Task<ClaimsPrincipal> CreatePrincipalAsync(SignInManager<ApplicationUser> signIn,
         ApplicationUser user, IEnumerable<string> scopes)

@@ -55,10 +55,14 @@ internal static class ConsoleAuthenticationEndpoints
         auth.MapGet("/login-history", GetLoginHistory);
     }
 
-    private static IResult GetLoginHistory(ClaimsPrincipal principal, UserManager<ApplicationUser> users,
+    private static async Task<IResult> GetLoginHistory(ClaimsPrincipal principal, UserManager<ApplicationUser> users,
         SignInActivity activity) =>
         (principal.FindFirstValue(Claims.Subject) ?? users.GetUserId(principal)) is { } userId
-            ? TypedResults.Ok(activity.GetRecent(userId))
+            ? TypedResults.Ok((await activity.GetRecentAsync(userId)).Select(entry => new LoginHistoryEntry(
+                entry.Time, entry.Outcome.ToString(), entry.Method.ToString(), entry.Client)))
             : TypedResults.Forbid(authenticationSchemes:
                 [IdentityConstants.BearerScheme, OpenIddictValidationAspNetCoreDefaults.AuthenticationScheme]);
+
+    // Outcome and method are stable identifiers (enum names); clients map them to display text.
+    private sealed record LoginHistoryEntry(DateTimeOffset Time, string Outcome, string Method, string Client);
 }

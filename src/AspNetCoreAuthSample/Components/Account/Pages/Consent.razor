@@ -1,0 +1,56 @@
+@page "/connect/consent"
+@attribute [Microsoft.AspNetCore.Authorization.Authorize]
+
+@using AspNetCoreAuthSample.Security
+@using OpenIddict.Abstractions
+
+@inject IOpenIddictApplicationManager Applications
+
+<PageTitle>Approve sign-in</PageTitle>
+
+<h1>Approve sign-in</h1>
+
+@if (clientName is null)
+{
+    <p class="text-danger" role="alert">This sign-in request is invalid. Start sign-in again from your app.</p>
+}
+else
+{
+    <p><strong>@clientName</strong> wants to sign in to your account.</p>
+    <p>If you approve, it can call this app's API as you and stay signed in until you sign out of it.</p>
+    <p class="text-danger">Approve only if you just started this sign-in yourself.</p>
+    @* Posts the original authorization request back to OpenIddict, which validates it again. *@
+    <form method="post" action="connect/authorize">
+        @foreach (var (name, values) in HttpContext.Request.Query)
+        {
+            if (name != "decision")
+            {
+                foreach (var value in values)
+                {
+                    <input type="hidden" name="@name" value="@value" />
+                }
+            }
+        }
+        <button type="submit" name="decision" value="approve" class="btn btn-primary">Approve</button>
+        <button type="submit" name="decision" value="deny" class="btn btn-secondary">Deny</button>
+    </form>
+}
+
+@code {
+    [CascadingParameter]
+    private HttpContext HttpContext { get; set; } = default!;
+
+    [SupplyParameterFromQuery(Name = "client_id")]
+    private string? ClientId { get; set; }
+
+    private string? clientName;
+
+    protected override async Task OnInitializedAsync()
+    {
+        OidcAuthentication.SetApprovalPageHeaders(HttpContext.Response);
+        if (!string.IsNullOrEmpty(ClientId) && await Applications.FindByClientIdAsync(ClientId) is { } application)
+        {
+            clientName = await Applications.GetLocalizedDisplayNameAsync(application) ?? ClientId;
+        }
+    }
+}

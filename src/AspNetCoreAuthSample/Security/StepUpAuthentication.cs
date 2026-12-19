@@ -23,7 +23,7 @@ internal static class StepUpAuthentication
         services.AddScoped<StepUpGrants>();
         services.AddScoped<CredentialPasskeyVerification>();
         services.Configure<IdentityPasskeyOptions>(options => options.UserVerificationRequirement = "required");
-        services.AddSingleton<SignInActivity>();
+        services.AddScoped<SignInActivity>();
         services.AddScoped<IAuthorizationHandler, StepUpAuthorizationHandler>();
         services.AddSingleton<IAuthorizationMiddlewareResultHandler, StepUpAuthorizationResultHandler>();
         services.AddAuthorizationBuilder()
@@ -42,16 +42,9 @@ internal static class StepUpAuthentication
             {
                 // RefreshSignInAsync preserves ticket properties; a new login gets a new ID.
                 var sessionId = Guid.NewGuid().ToString("N");
-                if (context.Properties.Items.TryAdd(SessionIdKey, sessionId) &&
-                    context.Principal is { } principal)
+                if (context.Properties.Items.TryAdd(SessionIdKey, sessionId))
                 {
                     context.HttpContext.Items[NewSessionId] = sessionId;
-                    var services = context.HttpContext.RequestServices;
-                    var userId = services.GetRequiredService<UserManager<ApplicationUser>>().GetUserId(principal);
-                    if (userId is not null)
-                    {
-                        services.GetRequiredService<SignInActivity>().Record(userId);
-                    }
                 }
                 return Task.CompletedTask;
             };

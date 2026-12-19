@@ -147,18 +147,57 @@ internal sealed class SampleClient(Uri server, SessionStore sessions, HttpClient
         using (response)
         {
             EnsureStatus(response, HttpStatusCode.OK);
-            var entries = await response.Content.ReadFromJsonAsync(ApiJsonContext.Default.DateTimeOffsetArray, cancellationToken)
-                ?? throw new JsonException("Missing login history.");
+            var entries = await response.Content.ReadFromJsonAsync(ApiJsonContext.Default.LoginHistoryEntryArray,
+                cancellationToken) ?? throw new JsonException("Missing login history.");
             if (entries.Length == 0)
             {
                 Console.WriteLine("No recent sign-ins recorded.");
+                return;
             }
-            foreach (var entry in entries)
+
+            string[][] rows =
+            [
+                ["Time (UTC)", "Result", "Method", "Client"],
+                .. entries.Select(entry => new[]
+                {
+                    entry.Time.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
+                    DescribeOutcome(entry.Outcome), DescribeMethod(entry.Method), entry.Client
+                })
+            ];
+            var widths = Enumerable.Range(0, 4).Select(column => rows.Max(row => row[column].Length)).ToArray();
+            foreach (var row in rows)
             {
-                Console.WriteLine(entry.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture));
+                Console.WriteLine(string.Join("  ", row.Select((cell, column) => cell.PadRight(widths[column]))).TrimEnd());
             }
         }
     }
+
+    // The API returns stable identifiers; unknown values from a newer server are shown as-is.
+    private static string DescribeOutcome(string outcome) => outcome switch
+    {
+        "Succeeded" => "Succeeded",
+        "WrongPassword" => "Wrong password",
+        "WrongAuthenticatorCode" => "Wrong authenticator code",
+        "WrongRecoveryCode" => "Wrong recovery code",
+        "LockedOut" => "Locked out",
+        "NotAllowed" => "Not allowed",
+        "Denied" => "Denied by user",
+        _ => outcome
+    };
+
+    private static string DescribeMethod(string method) => method switch
+    {
+        "Password" => "Password",
+        "PasswordAndAuthenticator" => "Password and authenticator code",
+        "RecoveryCode" => "Password and recovery code",
+        "Passkey" => "Passkey",
+        "ExternalLogin" => "External login",
+        "BrowserFlow" => "Browser flow",
+        "DeviceFlow" => "Device code flow",
+        _ => method
+    };
+
+    internal sealed record LoginHistoryEntry(DateTimeOffset Time, string Outcome, string Method, string Client);
 
     private async Task<(HttpResponseMessage Response, Session Session)> GetAuthenticatedAsync(string path,
         CancellationToken cancellationToken)

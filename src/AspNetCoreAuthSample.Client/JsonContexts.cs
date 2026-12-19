@@ -15,7 +15,7 @@ namespace AspNetCoreAuthSample.Client;
 [JsonSerializable(typeof(TokenResponses.OidcToken))]
 [JsonSerializable(typeof(TokenResponses.OAuthError))]
 [JsonSerializable(typeof(DeviceCodeFlow.DeviceAuthorization))]
-[JsonSerializable(typeof(DateTimeOffset[]))]
+[JsonSerializable(typeof(SampleClient.LoginHistoryEntry[]))]
 internal sealed partial class ApiJsonContext : JsonSerializerContext;
 
 // The saved session file, using default (PascalCase) options so existing files keep loading.

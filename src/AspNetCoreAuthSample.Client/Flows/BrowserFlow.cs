@@ -39,25 +39,24 @@ internal static class BrowserFlow
         NameValueCollection callback;
         try
         {
-            callback = await listener.WaitForCallbackAsync(timeout.Token);
+            callback = await listener.WaitForCallbackAsync(state, timeout.Token);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             throw new ClientException("Timed out waiting for the browser sign-in.");
         }
 
-        if (callback["state"] != state)
-        {
-            throw new ClientException("The sign-in response didn't match this request.");
-        }
-        // Reject responses issued by a different authorization server (RFC 9207).
-        if (callback["iss"] is { } issuer && issuer != server.AbsoluteUri)
+        // The listener only returns the response carrying this request's state. Also require the issuer, which
+        // this server always sends, so a response from another authorization server is rejected (RFC 9207).
+        if (callback["iss"] != server.AbsoluteUri)
         {
             throw new ClientException("The sign-in response came from an unexpected server.");
         }
         if (callback["error"] is { } callbackError)
         {
-            throw new ClientException($"Sign-in failed: {callbackError}.");
+            throw new ClientException(callbackError == "access_denied"
+                ? "The sign-in request was denied."
+                : $"Sign-in failed: {callbackError}.");
         }
         if (callback["code"] is not { Length: > 0 } code)
         {

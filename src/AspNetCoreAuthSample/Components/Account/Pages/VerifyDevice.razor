@@ -59,7 +59,7 @@ else
 
     protected override async Task OnInitializedAsync()
     {
-        HttpContext.Response.Headers.CacheControl = "no-store";
+        AspNetCoreAuthSample.Security.OidcAuthentication.SetApprovalPageHeaders(HttpContext.Response);
         // OpenIddict validates the user_code query parameter before this page runs.
         var result = await HttpContext.AuthenticateAsync(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
         if (result.Principal?.GetClaim(OpenIddictConstants.Claims.ClientId) is { Length: > 0 } clientId &&

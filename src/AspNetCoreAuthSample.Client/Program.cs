@@ -28,7 +28,8 @@ root.Subcommands.Add(logout);
 var status = new Command("status", "Check whether your session is valid.");
 status.SetAction((_, cancellationToken) =>
     SampleClient.RunAsync(client => client.ShowStatusAsync(cancellationToken)));
-var history = new Command("login-history", "Show your recent browser sign-ins.");
+var history = new Command("login-history",
+    "Show recent sign-in attempts to your account: when, the result, the method, and the client.");
 history.SetAction((_, cancellationToken) =>
     SampleClient.RunAsync(client => client.ShowLoginHistoryAsync(cancellationToken)));
 root.Subcommands.Add(new Command("auth", "Inspect your sign-in session.") { Subcommands = { status, history } });
