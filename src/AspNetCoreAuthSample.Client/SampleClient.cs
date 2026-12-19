@@ -15,7 +15,7 @@ internal static class LoginFlows
 }
 
 // Runs commands: picks a login flow, stores the session, and calls the API, refreshing tokens once if needed.
-internal sealed class SampleClient(Uri server, SessionStore sessions, HttpClient http)
+internal sealed partial class SampleClient(Uri server, SessionStore sessions, HttpClient http)
 {
     internal static async Task<int> RunAsync(Func<SampleClient, Task> command)
     {
@@ -133,7 +133,7 @@ internal sealed class SampleClient(Uri server, SessionStore sessions, HttpClient
 
     internal async Task ShowStatusAsync(CancellationToken cancellationToken)
     {
-        var (response, session) = await GetAuthenticatedAsync("/api/auth/status", cancellationToken);
+        var (response, session) = await SendAuthenticatedAsync(HttpMethod.Get, "/api/auth/status", cancellationToken);
         using (response)
         {
             EnsureStatus(response, HttpStatusCode.NoContent);
@@ -143,7 +143,7 @@ internal sealed class SampleClient(Uri server, SessionStore sessions, HttpClient
 
     internal async Task ShowLoginHistoryAsync(CancellationToken cancellationToken)
     {
-        var (response, _) = await GetAuthenticatedAsync("/api/auth/login-history", cancellationToken);
+        var (response, _) = await SendAuthenticatedAsync(HttpMethod.Get, "/api/auth/login-history", cancellationToken);
         using (response)
         {
             EnsureStatus(response, HttpStatusCode.OK);
@@ -164,11 +164,16 @@ internal sealed class SampleClient(Uri server, SessionStore sessions, HttpClient
                     DescribeOutcome(entry.Outcome), DescribeMethod(entry.Method), entry.Client
                 })
             ];
-            var widths = Enumerable.Range(0, 4).Select(column => rows.Max(row => row[column].Length)).ToArray();
-            foreach (var row in rows)
-            {
-                Console.WriteLine(string.Join("  ", row.Select((cell, column) => cell.PadRight(widths[column]))).TrimEnd());
-            }
+            WriteTable(rows);
+        }
+    }
+
+    private static void WriteTable(string[][] rows)
+    {
+        var widths = Enumerable.Range(0, rows[0].Length).Select(column => rows.Max(row => row[column].Length)).ToArray();
+        foreach (var row in rows)
+        {
+            Console.WriteLine(string.Join("  ", row.Select((cell, column) => cell.PadRight(widths[column]))).TrimEnd());
         }
     }
 
@@ -201,7 +206,7 @@ internal sealed class SampleClient(Uri server, SessionStore sessions, HttpClient
 
     // Refreshes an expired or rejected access token, and steps up when the API asks for a more recent verification
     // (RFC 9470). Each happens at most once per command.
-    private async Task<(HttpResponseMessage Response, Session Session)> GetAuthenticatedAsync(string path,
+    private async Task<(HttpResponseMessage Response, Session Session)> SendAuthenticatedAsync(HttpMethod method, string path,
         CancellationToken cancellationToken)
     {
         var session = await sessions.LoadAsync(server, cancellationToken);
@@ -215,7 +220,7 @@ internal sealed class SampleClient(Uri server, SessionStore sessions, HttpClient
 
         while (true)
         {
-            var response = await SendAsync(path, session.AccessToken, cancellationToken);
+            var response = await SendAsync(method, path, session.AccessToken, cancellationToken);
             if (response.StatusCode != HttpStatusCode.Unauthorized)
             {
                 return (response, session);
@@ -289,9 +294,10 @@ internal sealed class SampleClient(Uri server, SessionStore sessions, HttpClient
         return steppedUp;
     }
 
-    private async Task<HttpResponseMessage> SendAsync(string path, string accessToken, CancellationToken cancellationToken)
+    private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string path, string accessToken,
+        CancellationToken cancellationToken)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, path);
+        using var request = new HttpRequestMessage(method, path);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         return await http.SendAsync(request, cancellationToken);
     }

@@ -66,7 +66,8 @@
     private string VerificationDescription => purpose switch
     {
         _ when AccountStepUpChallenge.IsOidcReturnUrl(ReturnUrl) =>
-            "An app you're signing in to asks you to verify your identity. After verifying, you'll return to the sign-in.",
+            $"An app you're signing in to asks to {OidcStepUp.DescribeAccess(purpose)} for the next five minutes. " +
+            "Verify your identity to continue. You'll then return to the sign-in to approve or deny it.",
         StepUpPurpose.PasswordChange => "Verify your identity to authorize one password change within five minutes.",
         StepUpPurpose.RecentSignIns => "Verify your identity to view recent sign-in activity for the next five minutes.",
         StepUpPurpose.Credentials => "Verify your identity to manage sign-in credentials for the next five minutes.",
@@ -117,7 +118,7 @@
         canUsePasskey = purpose == StepUpPurpose.Credentials && (await UserManager.GetPasskeysAsync(user)).Count > 0;
         canUseStandardFactors = !requiresPassword || hasPassword;
         if (purpose == StepUpPurpose.MfaManagement && !requiresAuthenticator && !canUseStandardFactors &&
-            HttpMethods.IsGet(HttpContext.Request.Method))
+            HttpMethods.IsGet(HttpContext.Request.Method) && !AccountStepUpChallenge.IsOidcReturnUrl(ReturnUrl))
         {
             RedirectManager.RedirectTo("Account/Manage/ReplaceAuthenticator");
             return;

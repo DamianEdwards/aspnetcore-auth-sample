@@ -25,6 +25,17 @@ internal static class ConsolePrompts
         };
     }
 
+    internal static bool Confirm(string prompt)
+    {
+        if (Console.IsInputRedirected)
+        {
+            throw new ClientException("Pass --yes to confirm when input is redirected.");
+        }
+
+        Console.Write(prompt + " [y/N]: ");
+        return Console.ReadLine()?.Trim().ToLowerInvariant() is "y" or "yes";
+    }
+
     internal static string ReadSecret(string prompt)
     {
         Console.Write(prompt);

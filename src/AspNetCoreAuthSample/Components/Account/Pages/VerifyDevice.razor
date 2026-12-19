@@ -24,6 +24,10 @@ else if (Status == "denied")
 else if (clientName is not null)
 {
     <p><strong>@clientName</strong> is requesting access to your account.</p>
+    @if (stepUp is { } purpose)
+    {
+        <p>It also asks to <strong>@AspNetCoreAuthSample.Security.OidcStepUp.DescribeAccess(purpose)</strong> for the next five minutes.</p>
+    }
     <p>Confirm that this code matches the one shown on your device: <kbd>@UserCode</kbd></p>
     <p class="text-danger">Approve only if you started this sign-in yourself. Never approve a code someone else sent you.</p>
     <form method="post" action="connect/verify/decision">
@@ -58,6 +62,7 @@ else
     private string? UserCode { get; set; }
 
     private string? clientName;
+    private AspNetCoreAuthSample.Security.StepUpPurpose? stepUp;
 
     protected override async Task OnInitializedAsync()
     {
@@ -75,6 +80,7 @@ else
                     purpose, $"{AspNetCoreAuthSample.Security.OidcAuthentication.VerificationPath}?user_code={Uri.EscapeDataString(UserCode ?? "")}"));
                 return;
             }
+            stepUp = AspNetCoreAuthSample.Security.OidcStepUp.GetRequestedPurpose(result.Principal);
             clientName = await Applications.GetLocalizedDisplayNameAsync(application) ?? clientId;
         }
     }

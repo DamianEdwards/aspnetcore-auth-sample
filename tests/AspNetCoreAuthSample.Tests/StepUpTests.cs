@@ -786,7 +786,10 @@ public sealed class StepUpTests
         var resumed = Redirect(verified);
         Assert.StartsWith("/connect/authorize?", resumed);
         using var consent = await browser.GetAsync(resumed);
-        Assert.StartsWith("/connect/consent?", Redirect(consent));
+        var consentPage = Redirect(consent);
+        Assert.StartsWith("/connect/consent?", consentPage);
+        using var consentHtml = await browser.GetAsync(consentPage);
+        Assert.Contains("view your recent sign-in activity", await consentHtml.Content.ReadAsStringAsync());
         using var approved = await PostAsync(browser, "/connect/authorize",
             [.. parameters.Select(pair => (pair.Key, pair.Value)), ("decision", "approve")]);
         var code = QueryHelpers.ParseQuery(approved.Headers.Location!.Query)["code"].ToString();
@@ -833,6 +836,74 @@ public sealed class StepUpTests
             Assert.True((await users.UpdateSecurityStampAsync((await users.FindByEmailAsync(Email))!)).Succeeded);
         }
         await AssertStepUpRequiredAsync(client, deviceToken);
+    }
+
+    [Fact]
+    public async Task OidcClientsStepUpForFreshnessBasedAccountManagement()
+    {
+        using var app = new SampleApp();
+        var factors = (await app.SeedUserAsync(useMfa: true))!;
+        using var browser = app.CreateBrowser();
+        using var client = CreateApiClient(app);
+        using var passwordStep = await LoginAsync(browser);
+        using var signedIn = await PostAsync(browser, Redirect(passwordStep), ("_handler", "login-with-2fa"),
+            ("Input.TwoFactorCode", SampleApp.GetAuthenticatorCode(factors.AuthenticatorKey)));
+        Assert.Equal("/", Redirect(signedIn));
+
+        async Task<string> StepUpWithDeviceAsync(string acr, string segment, string expectedAccess,
+            params (string Name, string Value)[] factorFields)
+        {
+            var device = await OidcAsync(client, "/connect/device", HttpStatusCode.OK, ("client_id", ClientId),
+                ("scope", "openid offline_access"), ("acr_values", acr), ("max_age", "300"));
+            var userCode = device.GetProperty("user_code").GetString()!;
+            var verification = "/connect/verify?user_code=" + Uri.EscapeDataString(userCode);
+            using var page = await browser.GetAsync(verification);
+            var stepUp = Redirect(page);
+            Assert.StartsWith($"{Manage}StepUp/{segment}?returnUrl=", stepUp);
+            using var verified = await PostAsync(browser, stepUp, [("_handler", "step-up"), .. factorFields]);
+            Assert.Equal(verification, Redirect(verified));
+            using var approval = await browser.GetAsync(verification);
+            Assert.Contains(expectedAccess, await approval.Content.ReadAsStringAsync());
+            using var approved = await PostAsync(browser, "/connect/verify/decision", ("user_code", userCode),
+                ("decision", "approve"));
+            Assert.Equal("/connect/verify?status=approved", Redirect(approved));
+            return (await OidcAsync(client, "/connect/token", HttpStatusCode.OK,
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("device_code", device.GetProperty("device_code").GetString()!), ("client_id", ClientId)))
+                .GetProperty("access_token").GetString()!;
+        }
+
+        // MFA management needs the password and, with MFA on, an authenticator code, as on the web page.
+        var mfaToken = await StepUpWithDeviceAsync(MfaManagementAcr, "mfa-management", "generate new recovery codes",
+            ("Input.Password", Password), ("Input.Code", SampleApp.GetAuthenticatorCode(factors.AuthenticatorKey)));
+        var status = await SendApiAsync(client, mfaToken, HttpMethod.Get, "/api/account/mfa");
+        Assert.True(status.GetProperty("twoFactorEnabled").GetBoolean());
+        Assert.Equal(2, status.GetProperty("recoveryCodesLeft").GetInt32());
+
+        // Freshness: the same verification authorizes further calls until it expires.
+        var codes = (await SendApiAsync(client, mfaToken, HttpMethod.Post, "/api/account/mfa/recovery-codes"))
+            .GetProperty("codes").EnumerateArray().Select(code => code.GetString()).ToArray();
+        Assert.Equal(10, codes.Length);
+        Assert.DoesNotContain(factors.RecoveryCodes[0], codes);
+        Assert.Equal(10, (await SendApiAsync(client, mfaToken, HttpMethod.Get, "/api/account/mfa"))
+            .GetProperty("recoveryCodesLeft").GetInt32());
+
+        // Each verification satisfies only its own policy.
+        await AssertStepUpRequiredAsync(client, mfaToken, "/api/account/credentials", CredentialsAcr);
+        await AssertStepUpRequiredAsync(client, mfaToken);
+        var credentialsToken = await StepUpWithDeviceAsync(CredentialsAcr, "credentials", "view your sign-in credentials",
+            ("Input.Password", Password), ("Input.Code", SampleApp.GetAuthenticatorCode(factors.AuthenticatorKey)));
+        var credentials = await SendApiAsync(client, credentialsToken, HttpMethod.Get, "/api/account/credentials");
+        Assert.True(credentials.GetProperty("hasPassword").GetBoolean());
+        Assert.Empty(credentials.GetProperty("passkeys").EnumerateArray());
+        Assert.Empty(credentials.GetProperty("externalLogins").EnumerateArray());
+        await AssertStepUpRequiredAsync(client, credentialsToken, "/api/account/mfa", MfaManagementAcr);
+        await AssertStepUpRequiredAsync(client, credentialsToken, "/api/account/mfa/recovery-codes", MfaManagementAcr,
+            HttpMethod.Post);
+
+        app.Clock.Advance(TimeSpan.FromMinutes(5));
+        await AssertStepUpRequiredAsync(client, mfaToken, "/api/account/mfa", MfaManagementAcr);
+        await AssertStepUpRequiredAsync(client, credentialsToken, "/api/account/credentials", CredentialsAcr);
     }
 
     private const string ClientId = "auth-sample-cli";
@@ -912,21 +983,37 @@ public sealed class StepUpTests
         return (await response.Content.ReadFromJsonAsync<JsonElement[]>())!;
     }
 
-    // The RFC 9470 challenge a client sees when its token lacks a fresh sign-in activity step-up.
-    private static async Task AssertStepUpRequiredAsync(HttpClient client, string accessToken)
+    // The RFC 9470 challenge a client sees when its token lacks a fresh step-up for the endpoint's policy.
+    private static async Task AssertStepUpRequiredAsync(HttpClient client, string accessToken,
+        string path = "/api/auth/login-history", string acr = RecentSignInsAcr, HttpMethod? method = null)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Get, "/api/auth/login-history");
+        using var request = new HttpRequestMessage(method ?? HttpMethod.Get, path);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
         using var response = await client.SendAsync(request);
         Assert.Equal(HttpStatusCode.Unauthorized, response.StatusCode);
         var challenge = Assert.Single(response.Headers.WwwAuthenticate);
         Assert.Equal("Bearer", challenge.Scheme);
         Assert.Contains("error=\"insufficient_user_authentication\"", challenge.Parameter);
-        Assert.Contains($"acr_values=\"{RecentSignInsAcr}\"", challenge.Parameter);
+        Assert.Contains($"acr_values=\"{acr}\"", challenge.Parameter);
         Assert.Contains("max_age=300", challenge.Parameter);
     }
 
+    private static async Task<JsonElement> SendApiAsync(HttpClient client, string accessToken, HttpMethod method,
+        string path)
+    {
+        using var request = new HttpRequestMessage(method, path);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        using var response = await client.SendAsync(request);
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.True(response.StatusCode == HttpStatusCode.OK, $"{method} {path}: {response.StatusCode} {body}");
+        Assert.True(response.Headers.CacheControl?.NoStore);
+        using var document = JsonDocument.Parse(body);
+        return document.RootElement.Clone();
+    }
+
     private const string RecentSignInsAcr = "urn:aspnetcore-auth-sample:step-up:recent-sign-ins";
+    private const string MfaManagementAcr = "urn:aspnetcore-auth-sample:step-up:mfa-management";
+    private const string CredentialsAcr = "urn:aspnetcore-auth-sample:step-up:credentials";
 
     private static string Base64UrlEncode(byte[] bytes) => WebEncoders.Base64UrlEncode(bytes);
 

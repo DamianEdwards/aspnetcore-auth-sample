@@ -18,6 +18,10 @@ else
 {
     <p><strong>@clientName</strong> wants to sign in to your account.</p>
     <p>If you approve, it can call this app's API as you and stay signed in until you sign out of it.</p>
+    @if (stepUp is { } purpose)
+    {
+        <p>It also asks to <strong>@OidcStepUp.DescribeAccess(purpose)</strong> for the next five minutes.</p>
+    }
     <p class="text-danger">Approve only if you just started this sign-in yourself.</p>
     @* Posts the original authorization request back to OpenIddict, which validates it again. *@
     <form method="post" action="connect/authorize">
@@ -43,11 +47,16 @@ else
     [SupplyParameterFromQuery(Name = "client_id")]
     private string? ClientId { get; set; }
 
+    [SupplyParameterFromQuery(Name = "acr_values")]
+    private string? AcrValues { get; set; }
+
     private string? clientName;
+    private StepUpPurpose? stepUp;
 
     protected override async Task OnInitializedAsync()
     {
         OidcAuthentication.SetApprovalPageHeaders(HttpContext.Response);
+        stepUp = OidcStepUp.GetPurpose((AcrValues ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries));
         if (!string.IsNullOrEmpty(ClientId) && await Applications.FindByClientIdAsync(ClientId) is { } application)
         {
             clientName = await Applications.GetLocalizedDisplayNameAsync(application) ?? ClientId;

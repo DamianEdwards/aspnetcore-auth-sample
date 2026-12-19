@@ -15,6 +15,8 @@ namespace AspNetCoreAuthSample.Security;
 internal static class OidcStepUp
 {
     internal const string RecentSignInsAcr = "urn:aspnetcore-auth-sample:step-up:recent-sign-ins";
+    internal const string MfaManagementAcr = "urn:aspnetcore-auth-sample:step-up:mfa-management";
+    internal const string CredentialsAcr = "urn:aspnetcore-auth-sample:step-up:credentials";
     internal const string AcrClaim = "acr";
     internal const string AuthTimeClaim = "auth_time";
     // Private claim (no destination) that carries a device authorization request's acr_values to the approval page.
@@ -22,14 +24,34 @@ internal static class OidcStepUp
 
     internal sealed record Verification(StepUpPurpose Purpose, DateTimeOffset VerifiedAt);
 
-    // Only the read-only, freshness-based sign-in activity policy is available to clients so far.
-    internal static StepUpPurpose? GetPurpose(IEnumerable<string> acrValues) =>
-        acrValues.Contains(RecentSignInsAcr) ? StepUpPurpose.RecentSignIns : null;
-
-    private static string GetAcr(StepUpPurpose purpose) => purpose switch
+    // Clients can request the freshness-based policies, which authorize any number of calls for five minutes.
+    // Each acr satisfies only its own policy, as each web grant does. Operation-bound password changes aren't
+    // available to clients.
+    private static readonly Dictionary<string, StepUpPurpose> Purposes = new(StringComparer.Ordinal)
     {
-        StepUpPurpose.RecentSignIns => RecentSignInsAcr,
-        _ => throw new ArgumentOutOfRangeException(nameof(purpose), purpose, "Clients can't request this step-up yet.")
+        [RecentSignInsAcr] = StepUpPurpose.RecentSignIns,
+        [MfaManagementAcr] = StepUpPurpose.MfaManagement,
+        [CredentialsAcr] = StepUpPurpose.Credentials
+    };
+
+    // The first supported value, in the client's order of preference (OpenID Connect Core §3.1.2.1).
+    internal static StepUpPurpose? GetPurpose(IEnumerable<string> acrValues) =>
+        acrValues.Select(acr => Purposes.TryGetValue(acr, out var purpose) ? purpose : (StepUpPurpose?)null)
+            .FirstOrDefault(purpose => purpose is not null);
+
+    private static string GetAcr(StepUpPurpose purpose) =>
+        Purposes.FirstOrDefault(pair => pair.Value == purpose).Key ??
+        throw new ArgumentOutOfRangeException(nameof(purpose), purpose, "Clients can't request this step-up.");
+
+    // What a stepped-up token lets an app do, for the verification and approval pages. Device codes can be phished,
+    // so users should see the elevated access before they verify and approve.
+    internal static string DescribeAccess(StepUpPurpose purpose) => purpose switch
+    {
+        StepUpPurpose.RecentSignIns => "view your recent sign-in activity",
+        StepUpPurpose.MfaManagement =>
+            "view your two-factor authentication settings and generate new recovery codes, which replace your current ones",
+        StepUpPurpose.Credentials => "view your sign-in credentials: password status, passkeys, and external logins",
+        _ => throw new ArgumentOutOfRangeException(nameof(purpose), purpose, "Clients can't request this step-up.")
     };
 
     // OpenIddict handles device authorization requests itself, so copy any requested acr into the device and
