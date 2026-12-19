@@ -1,6 +1,6 @@
 # Advanced ASP.NET Core Authentication Samples
 
-Practical examples of authentication and authorization in ASP.NET Core. The first sample is a .NET 11 Blazor Web App based on the built-in **Individual Accounts** template. It uses ASP.NET Core Identity, SQLite, and server-rendered account pages. The [token examples](#planned-token-samples) are planned, not implemented.
+Practical examples of authentication and authorization in ASP.NET Core. The sample is a .NET 11 Blazor Web App based on the built-in **Individual Accounts** template. It uses ASP.NET Core Identity, SQLite, and server-rendered account pages. A [console client](#console-client) signs in to the same app with OpenID Connect flows through OpenIddict, or with Identity's built-in bearer tokens.
 
 ## Step-up authentication
 
@@ -29,7 +29,7 @@ dotnet dev-certs https --trust
 dotnet run --project src/AspNetCoreAuthSample --launch-profile https
 ```
 
-Open the HTTPS address printed by the app. Register a test account, follow the template's on-screen confirmation link, and sign in.
+Open the HTTPS address printed by the app. Register a test account, follow the template's on-screen confirmation link, and sign in. If you already have a local database, rerun `dotnet ef database update` after pulling changes that add migrations, such as the OpenIddict tables, and then restart the app.
 
 1. Open your account settings and select **Two-factor authentication**. Verify your identity, then select **Set up authenticator app**. Scan the QR code or enter the setup key manually, then enter the code from your authenticator app to finish enrollment. The QR code is generated locally; the setup key is not sent to a third-party service. Revisit MFA settings: you'll now need a password **and** an authenticator code.
 2. Select **Password**. This asks you to verify again even if the MFA-management grant is still valid. Submit a password change; revisiting the original form URL starts a new verification. To see the timeout without changing the password, open a verified password-change form and wait five minutes before refreshing it.
@@ -59,17 +59,40 @@ pwsh -File tests/AspNetCoreAuthSample.Tests/bin/Debug/net11.0/playwright.ps1 ins
 dotnet test --no-build
 ```
 
-## Planned token samples
-
-The token samples will use a small client and a protected API to compare three ways to authenticate requests. They'll run separately from the Blazor app so each sample's issuer, credentials, and API trust settings are clear.
-
-### ASP.NET Core Identity bearer tokens
+## Console client
 
 Tracked in [#1](https://github.com/DamianEdwards/aspnetcore-auth-sample/issues/1).
 
-Start with a .NET client that signs in through [`MapIdentityApi`](https://learn.microsoft.com/aspnet/core/security/authentication/identity-api-authorization), calls a protected API, and refreshes an expired access token. Show what succeeds with a valid token and what the API returns when the token is missing or expired.
+The console client signs in to the same app in one of three ways and then calls a protected API. With the HTTPS server running and a confirmed account, run these from the repository root:
 
-This is the baseline: anyone presenting a valid bearer token can use it. Identity's built-in tokens are opaque, proprietary tokens, not JWTs. The built-in endpoints are not an OAuth authorization server, so the next two samples will use an authorization server that supports the relevant standard rather than extending `MapIdentityApi` into one.
+```sh
+dotnet run --project src/AspNetCoreAuthSample.Client -- login
+dotnet run --project src/AspNetCoreAuthSample.Client -- auth status
+dotnet run --project src/AspNetCoreAuthSample.Client -- auth login-history
+dotnet run --project src/AspNetCoreAuthSample.Client -- logout
+```
+
+`login` prompts you to choose a flow. To skip the prompt, pass `--flow browser`, `--flow device`, or `--flow password`.
+
+| Flow | Standard | How you sign in |
+| --- | --- | --- |
+| `browser` (default) | OAuth 2.0 authorization code flow with PKCE for native apps ([RFC 7636](https://www.rfc-editor.org/rfc/rfc7636.html), [RFC 8252](https://www.rfc-editor.org/rfc/rfc8252.html)) | The client opens your browser. After you sign in, the browser redirects to a temporary `http://127.0.0.1:<port>/callback` listener in the client. |
+| `device` | OAuth 2.0 device authorization grant ([RFC 8628](https://www.rfc-editor.org/rfc/rfc8628.html)) | The client shows a code and the `/connect/verify` URL. Sign in on any device, confirm that the code matches, and approve. The client polls until you approve, deny, or the code expires. |
+| `password` | ASP.NET Core Identity API ([`MapIdentityApi`](https://learn.microsoft.com/aspnet/core/security/authentication/identity-api-authorization)) | The client prompts for your email and password without echoing them, and for an authenticator code if required. |
+
+The executable is named `client`. Run `client --help` or `client login --help` to see the available commands and options. It defaults to `https://localhost:7183`; set `AUTH_SAMPLE_URL` to use a different trusted HTTPS origin. Use the web app for registration, passkeys, and account recovery.
+
+The `browser` and `device` flows use [OpenIddict](https://documentation.openiddict.com/) as an OpenID Connect server in the same app. Sign-in happens through the existing Identity pages, so MFA and passkeys work, and the client never handles your password. The client is registered at startup as a public native client, `auth-sample-cli`, that must use PKCE. Its loopback redirect URI matches any port. The sample treats the browser sign-in as consent for its first-party client. Device approval always shows the client name and code, because a device code can be phished: approve only a sign-in you started.
+
+The `/api/auth/status` and `/api/auth/login-history` endpoints accept Identity bearer tokens or OpenIddict access tokens, not browser cookies. Status checks the session with the server, and both commands try one refresh if the access token has expired or is rejected. Each flow refreshes through its own endpoint. Refresh fails after the account's security stamp changes, for example after a password change. History returns the signed-in user's browser sign-in history, newest first; console sign-ins and refreshes aren't recorded yet. The browser history page still requires step-up; the API requires a valid token but does not yet require step-up.
+
+`logout` deletes the local session. For the `browser` and `device` flows, it first revokes the refresh and access tokens at OpenIddict's `/connect/revoke` endpoint ([RFC 7009](https://www.rfc-editor.org/rfc/rfc7009.html)); if revocation fails, the local session is kept so you can try again. The API checks each OpenIddict access token's database entry, so a revoked token stops working immediately rather than when it expires. Identity API tokens from the `password` flow can't be revoked: after `logout`, a copied access token stays valid until it expires, and a copied refresh token works until it expires or the account's security stamp changes.
+
+This is a local demo. Identity API tokens are opaque and proprietary; OpenIddict tokens are encrypted JWTs that only this app can read. OpenIddict uses development signing and encryption certificates, which it creates in your user certificate store, and the app refuses to start outside Development without persistent certificates. The client stores one session in `AspNetCoreAuthSample/client-session.json` under your local application data directory. The file is not encrypted or device-bound; anyone who obtains a valid token can use it. To remove the local session, run `client logout`.
+
+## Planned token samples
+
+The following samples will run separately from the Blazor app, using authorization servers that support the relevant standards.
 
 ### Key-bound tokens with DPoP
 

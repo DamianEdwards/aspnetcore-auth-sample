@@ -1,0 +1,240 @@
+using System.Security.Claims;
+using AspNetCoreAuthSample.Data;
+using Microsoft.AspNetCore;
+using Microsoft.AspNetCore.Antiforgery;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Http.HttpResults;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using OpenIddict.Abstractions;
+using OpenIddict.Server.AspNetCore;
+using static OpenIddict.Abstractions.OpenIddictConstants;
+
+namespace AspNetCoreAuthSample.Security;
+
+internal static class OidcAuthentication
+{
+    internal const string ConsoleClientId = "auth-sample-cli";
+    internal const string VerificationPath = "/connect/verify";
+    internal const string VerificationDecisionPath = "/connect/verify/decision";
+
+    internal static void AddOidcAuthentication(this IServiceCollection services, IHostEnvironment environment)
+    {
+        services.AddOpenIddict()
+            .AddCore(options => options.UseEntityFrameworkCore().UseDbContext<ApplicationDbContext>())
+            .AddServer(options =>
+            {
+                options.SetAuthorizationEndpointUris("connect/authorize")
+                    .SetDeviceAuthorizationEndpointUris("connect/device")
+                    .SetEndUserVerificationEndpointUris(VerificationPath.TrimStart('/'),
+                        VerificationDecisionPath.TrimStart('/'))
+                    .SetTokenEndpointUris("connect/token")
+                    .SetRevocationEndpointUris("connect/revoke");
+
+                options.AllowAuthorizationCodeFlow()
+                    .RequireProofKeyForCodeExchange()
+                    .AllowDeviceAuthorizationFlow()
+                    .AllowRefreshTokenFlow();
+                options.RegisterScopes(Scopes.OpenId, Scopes.Profile, Scopes.OfflineAccess);
+
+                if (!environment.IsDevelopment())
+                {
+                    throw new InvalidOperationException(
+                        "Configure persistent OpenIddict signing and encryption certificates before running outside Development.");
+                }
+                options.AddDevelopmentEncryptionCertificate()
+                    .AddDevelopmentSigningCertificate();
+
+                options.UseAspNetCore()
+                    .EnableAuthorizationEndpointPassthrough()
+                    .EnableEndUserVerificationEndpointPassthrough()
+                    .EnableTokenEndpointPassthrough();
+            })
+            .AddValidation(options =>
+            {
+                options.UseLocalServer();
+                // Check each access token's database entry so revoked tokens (client logout) stop working
+                // immediately instead of when they expire. This costs one lookup per API request.
+                options.EnableTokenEntryValidation();
+                options.UseAspNetCore();
+            });
+
+        services.AddHostedService<ConsoleClientRegistration>();
+    }
+
+    internal static void MapOidcEndpoints(this WebApplication app)
+    {
+        var connect = app.MapGroup("/connect")
+            .WithMetadata(new SkipStatusCodePagesAttribute());
+        connect.AddEndpointFilter(async (context, next) =>
+        {
+            context.HttpContext.Response.Headers.CacheControl = "no-store";
+            return await next(context);
+        });
+
+        connect.MapMethods("/authorize", [HttpMethods.Get, HttpMethods.Post], AuthorizeAsync);
+        connect.MapPost("/token", ExchangeAsync);
+        connect.MapPost("/verify/decision", DecideDeviceRequestAsync)
+            .RequireAuthorization()
+            // OpenIddict reads this form before endpoint filters run; validate explicitly in the handler.
+            .DisableAntiforgery();
+    }
+
+    private static async Task<IResult> AuthorizeAsync(HttpContext context, UserManager<ApplicationUser> users,
+        SignInManager<ApplicationUser> signIn)
+    {
+        var request = context.GetOpenIddictServerRequest()
+            ?? throw new InvalidOperationException("The OpenID Connect request cannot be retrieved.");
+        var result = await context.AuthenticateAsync(IdentityConstants.ApplicationScheme);
+        var user = result.Succeeded ? await users.GetUserAsync(result.Principal) : null;
+        if (user is null)
+        {
+            if (request.HasPromptValue(PromptValues.None))
+            {
+                return Forbid(Errors.LoginRequired, "The user is not signed in.");
+            }
+
+            // Sign in with the existing Identity pages, including MFA and passkeys, then resume this request.
+            return TypedResults.Challenge(new AuthenticationProperties
+            {
+                RedirectUri = context.Request.PathBase + context.Request.Path + context.Request.QueryString
+            }, [IdentityConstants.ApplicationScheme]);
+        }
+
+        // The sample CLI is a first-party client, so the browser sign-in is its consent.
+        return TypedResults.SignIn(await CreatePrincipalAsync(signIn, user, request.GetScopes()),
+            authenticationScheme: OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+    }
+
+    private static async Task<IResult> ExchangeAsync(HttpContext context, SignInManager<ApplicationUser> signIn)
+    {
+        var request = context.GetOpenIddictServerRequest()
+            ?? throw new InvalidOperationException("The OpenID Connect request cannot be retrieved.");
+        if (!request.IsAuthorizationCodeGrantType() && !request.IsDeviceCodeGrantType() &&
+            !request.IsRefreshTokenGrantType())
+        {
+            return Forbid(Errors.UnsupportedGrantType, "The grant type is not supported.");
+        }
+
+        // Reject the grant if the account changed (for example, a password reset) or can no longer sign in.
+        var result = await context.AuthenticateAsync(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+        if (result.Principal is not { } principal ||
+            await signIn.ValidateSecurityStampAsync(principal) is not { } user ||
+            !await signIn.CanSignInAsync(user))
+        {
+            return Forbid(Errors.InvalidGrant, "The token is no longer valid.");
+        }
+
+        return TypedResults.SignIn(await CreatePrincipalAsync(signIn, user, principal.GetScopes()),
+            authenticationScheme: OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+    }
+
+    private static async Task<IResult> DecideDeviceRequestAsync(HttpContext context, ICsrfProtection csrf,
+        UserManager<ApplicationUser> users, SignInManager<ApplicationUser> signIn, [FromForm] string? decision)
+    {
+        if (!(await csrf.ValidateAsync(context)).IsAllowed)
+        {
+            return TypedResults.BadRequest();
+        }
+
+        var result = await context.AuthenticateAsync(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+        if (string.IsNullOrEmpty(result.Principal?.GetClaim(Claims.ClientId)))
+        {
+            return TypedResults.LocalRedirect($"~{VerificationPath}?status=invalid");
+        }
+
+        if (await users.GetUserAsync(context.User) is not { } user)
+        {
+            return TypedResults.Challenge(authenticationSchemes: [IdentityConstants.ApplicationScheme]);
+        }
+
+        if (decision != "approve")
+        {
+            return TypedResults.Forbid(new AuthenticationProperties { RedirectUri = $"{VerificationPath}?status=denied" },
+                [OpenIddictServerAspNetCoreDefaults.AuthenticationScheme]);
+        }
+
+        return TypedResults.SignIn(await CreatePrincipalAsync(signIn, user, result.Principal.GetScopes()),
+            new AuthenticationProperties { RedirectUri = $"{VerificationPath}?status=approved" },
+            OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+    }
+
+    private static async Task<ClaimsPrincipal> CreatePrincipalAsync(SignInManager<ApplicationUser> signIn,
+        ApplicationUser user, IEnumerable<string> scopes)
+    {
+        // Keep Identity's user ID and security stamp claims for token refresh checks. They have no
+        // destination, so OpenIddict stores them only in codes and refresh tokens, not access tokens.
+        var principal = await signIn.CreateUserPrincipalAsync(user);
+        var identity = new ClaimsIdentity(principal.Claims, OpenIddictServerAspNetCoreDefaults.AuthenticationScheme,
+            Claims.Name, Claims.Role);
+        identity.SetClaim(Claims.Subject, await signIn.UserManager.GetUserIdAsync(user))
+            .SetClaim(Claims.Name, await signIn.UserManager.GetUserNameAsync(user));
+        identity.SetScopes(scopes);
+        identity.SetDestinations(claim => claim.Type switch
+        {
+            Claims.Subject => [Destinations.AccessToken, Destinations.IdentityToken],
+            Claims.Name when identity.HasScope(Scopes.Profile) => [Destinations.AccessToken, Destinations.IdentityToken],
+            _ => []
+        });
+        return new ClaimsPrincipal(identity);
+    }
+
+    private static ForbidHttpResult Forbid(string error, string description) =>
+        TypedResults.Forbid(new AuthenticationProperties(new Dictionary<string, string?>
+        {
+            [OpenIddictServerAspNetCoreConstants.Properties.Error] = error,
+            [OpenIddictServerAspNetCoreConstants.Properties.ErrorDescription] = description
+        }), [OpenIddictServerAspNetCoreDefaults.AuthenticationScheme]);
+}
+
+internal sealed class ConsoleClientRegistration(IServiceProvider services, ILogger<ConsoleClientRegistration> logger)
+    : IHostedService
+{
+    public async Task StartAsync(CancellationToken cancellationToken)
+    {
+        await using var scope = services.CreateAsyncScope();
+        var database = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().Database;
+        if ((await database.GetPendingMigrationsAsync(cancellationToken)).Any())
+        {
+            logger.LogWarning("The console client was not registered because database migrations are pending. " +
+                "Apply the migrations and restart the app to use the OpenID Connect flows.");
+            return;
+        }
+
+        var descriptor = new OpenIddictApplicationDescriptor
+        {
+            ClientId = OidcAuthentication.ConsoleClientId,
+            ClientType = ClientTypes.Public,
+            ApplicationType = ApplicationTypes.Native,
+            DisplayName = "ASP.NET Core auth sample CLI",
+            // Native loopback redirect URIs match any port (RFC 8252).
+            RedirectUris = { new Uri("http://127.0.0.1/callback") },
+            Permissions =
+            {
+                Permissions.Endpoints.Authorization,
+                Permissions.Endpoints.DeviceAuthorization,
+                Permissions.Endpoints.Token,
+                Permissions.Endpoints.Revocation,
+                Permissions.GrantTypes.AuthorizationCode,
+                Permissions.GrantTypes.DeviceCode,
+                Permissions.GrantTypes.RefreshToken,
+                Permissions.ResponseTypes.Code,
+                Permissions.Scopes.Profile
+            },
+            Requirements = { Requirements.Features.ProofKeyForCodeExchange }
+        };
+
+        var applications = scope.ServiceProvider.GetRequiredService<IOpenIddictApplicationManager>();
+        if (await applications.FindByClientIdAsync(descriptor.ClientId, cancellationToken) is { } application)
+        {
+            await applications.UpdateAsync(application, descriptor, cancellationToken);
+        }
+        else
+        {
+            await applications.CreateAsync(descriptor, cancellationToken);
+        }
+    }
+
+    public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+}

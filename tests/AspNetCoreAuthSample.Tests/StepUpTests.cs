@@ -1,9 +1,12 @@
 using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AspNetCoreAuthSample.Data;
+using Microsoft.AspNetCore.Authentication.BearerToken;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -12,6 +15,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Playwright;
 
 namespace AspNetCoreAuthSample.Tests;
@@ -365,6 +369,345 @@ public sealed class StepUpTests
         Assert.Equal("/", Redirect(newAuthenticator));
     }
 
+    [Fact]
+    public async Task ConsoleHistoryRequiresBearerAndOnlyReturnsTheSignedInUsersHistory()
+    {
+        const string history = "/api/auth/login-history";
+        const string status = "/api/auth/status";
+        using var app = new SampleApp();
+        using var browser = await SignInAsync(app);
+        using var client = app.CreateBrowser();
+        foreach (var path in new[] { status, history })
+        {
+            using var anonymous = await client.GetAsync(path);
+            Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
+            using var cookieOnly = await browser.GetAsync(path);
+            Assert.Equal(HttpStatusCode.Unauthorized, cookieOnly.StatusCode);
+        }
+
+        await using var scope = app.Services.CreateAsyncScope();
+        var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        const string otherEmail = "other@example.test";
+        Assert.True((await users.CreateAsync(new ApplicationUser
+        {
+            UserName = otherEmail, Email = otherEmail, EmailConfirmed = true
+        }, Password)).Succeeded);
+
+        async Task<AccessTokenResponse> LoginAsync(string email)
+        {
+            using var response = await client.PostAsJsonAsync("/api/identity/login", new { email, Password });
+            response.EnsureSuccessStatusCode();
+            Assert.True(response.Headers.CacheControl?.NoStore);
+            var token = (await response.Content.ReadFromJsonAsync<AccessTokenResponse>())!;
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token.AccessToken);
+            return token;
+        }
+
+        await LoginAsync(otherEmail);
+        using var otherHistory = await client.GetAsync(history);
+        otherHistory.EnsureSuccessStatusCode();
+        Assert.Empty((await otherHistory.Content.ReadFromJsonAsync<DateTimeOffset[]>())!);
+
+        var token = await LoginAsync(Email);
+        using var result = await client.GetAsync(history);
+        result.EnsureSuccessStatusCode();
+        Assert.True(result.Headers.CacheControl?.NoStore);
+        Assert.Equal(new[] { app.Clock.GetUtcNow() }, await result.Content.ReadFromJsonAsync<DateTimeOffset[]>());
+
+        app.Clock.Advance(TimeSpan.FromSeconds(token.ExpiresIn));
+        using var expired = await client.GetAsync(status);
+        Assert.Equal(HttpStatusCode.Unauthorized, expired.StatusCode);
+        using var refresh = await client.PostAsJsonAsync("/api/identity/refresh", new { token.RefreshToken });
+        refresh.EnsureSuccessStatusCode();
+        var renewed = (await refresh.Content.ReadFromJsonAsync<AccessTokenResponse>())!;
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", renewed.AccessToken);
+        using var active = await client.GetAsync(status);
+        Assert.Equal(HttpStatusCode.NoContent, active.StatusCode);
+
+        using var gated = await browser.GetAsync(Manage + "RecentSignIns");
+        Assert.Equal(Manage + "StepUp/recent-sign-ins", Redirect(gated));
+    }
+
+    [Fact]
+    public async Task ConsoleLoginRequiresConfiguredMfaAndDoesNotExposeWebAccountOperations()
+    {
+        const string login = "/api/identity/login";
+        using var app = new SampleApp();
+        var factors = (await app.SeedUserAsync(useMfa: true))!;
+        using var client = app.CreateClient(new()
+        {
+            BaseAddress = new Uri("https://localhost"), AllowAutoRedirect = false, HandleCookies = false
+        });
+
+        using var passwordOnly = await client.PostAsJsonAsync(login, new { Email, Password });
+        Assert.Equal(HttpStatusCode.Unauthorized, passwordOnly.StatusCode);
+        using var problem = JsonDocument.Parse(await passwordOnly.Content.ReadAsStringAsync());
+        Assert.Equal("RequiresTwoFactor", problem.RootElement.GetProperty("detail").GetString());
+
+        foreach (var query in new[] { "?useCookies=true", "?useSessionCookies=true" })
+        {
+            using var cookieLogin = await client.PostAsJsonAsync(login + query, new { Email, Password });
+            Assert.Equal(HttpStatusCode.BadRequest, cookieLogin.StatusCode);
+        }
+        using var recovery = await client.PostAsJsonAsync(login,
+            new { Email, Password, TwoFactorRecoveryCode = factors.RecoveryCodes[0] });
+        Assert.Equal(HttpStatusCode.BadRequest, recovery.StatusCode);
+
+        using var withCookie = new HttpRequestMessage(HttpMethod.Post, login)
+        {
+            Content = JsonContent.Create(new { Email, Password })
+        };
+        withCookie.Headers.Add("Cookie", "sample=remembered-browser");
+        using var cookieRejected = await client.SendAsync(withCookie);
+        Assert.Equal(HttpStatusCode.BadRequest, cookieRejected.StatusCode);
+
+        using var mfa = await client.PostAsJsonAsync(login,
+            new { Email, Password, TwoFactorCode = SampleApp.GetAuthenticatorCode(factors.AuthenticatorKey) });
+        mfa.EnsureSuccessStatusCode();
+        var token = (await mfa.Content.ReadFromJsonAsync<AccessTokenResponse>())!;
+        client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token.AccessToken);
+        using var blocked = await client.PostAsJsonAsync("/api/identity/manage/2fa", new { Enable = false });
+        Assert.Equal(HttpStatusCode.Unauthorized, blocked.StatusCode);
+        using var registration = await client.PostAsJsonAsync("/api/identity/register",
+            new { Email = "new@example.test", Password });
+        Assert.Equal(HttpStatusCode.NotFound, registration.StatusCode);
+    }
+
+    [Fact]
+    public async Task DeviceFlowRequiresSignedInApprovalAndIssuesRevocableApiTokens()
+    {
+        using var app = new SampleApp();
+        using var browser = await SignInAsync(app);
+        using var client = CreateApiClient(app);
+        var device = await OidcAsync(client, "/connect/device", HttpStatusCode.OK,
+            ("client_id", ClientId), ("scope", "openid offline_access"));
+        var userCode = device.GetProperty("user_code").GetString()!;
+        var deviceCode = device.GetProperty("device_code").GetString()!;
+        Task<JsonElement> PollAsync(HttpStatusCode status) => OidcAsync(client, "/connect/token", status,
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"), ("device_code", deviceCode),
+            ("client_id", ClientId));
+        Assert.Equal("authorization_pending", (await PollAsync(HttpStatusCode.BadRequest)).GetProperty("error").GetString());
+
+        var verification = "/connect/verify?user_code=" + Uri.EscapeDataString(userCode);
+        using var anonymous = app.CreateBrowser();
+        using var signInRequired = await anonymous.GetAsync(verification);
+        Assert.StartsWith("/Account/Login", Redirect(signInRequired));
+        using var page = await browser.GetAsync(verification);
+        Assert.Contains("ASP.NET Core auth sample CLI", await page.Content.ReadAsStringAsync());
+        using var crossSite = new HttpRequestMessage(HttpMethod.Post, "/connect/verify/decision")
+        {
+            Content = new FormUrlEncodedContent([KeyValuePair.Create("user_code", userCode),
+                KeyValuePair.Create("decision", "approve")])
+        };
+        crossSite.Headers.Add("Origin", "https://attacker.example");
+        crossSite.Headers.Add("Sec-Fetch-Site", "cross-site");
+        using var forged = await browser.SendAsync(crossSite);
+        Assert.Equal(HttpStatusCode.BadRequest, forged.StatusCode);
+        Assert.Equal("authorization_pending", (await PollAsync(HttpStatusCode.BadRequest)).GetProperty("error").GetString());
+
+        using var approved = await PostAsync(browser, "/connect/verify/decision", ("user_code", userCode),
+            ("decision", "approve"));
+        Assert.Equal("/connect/verify?status=approved", Redirect(approved));
+        var tokens = await PollAsync(HttpStatusCode.OK);
+        await AssertHistoryAsync(client, tokens.GetProperty("access_token").GetString()!);
+
+        var refreshToken = tokens.GetProperty("refresh_token").GetString()!;
+        var refreshed = await OidcAsync(client, "/connect/token", HttpStatusCode.OK,
+            ("grant_type", "refresh_token"), ("refresh_token", refreshToken), ("client_id", ClientId));
+        await using var scope = app.Services.CreateAsyncScope();
+        var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+        Assert.True((await users.UpdateSecurityStampAsync((await users.FindByEmailAsync(Email))!)).Succeeded);
+        var revoked = await OidcAsync(client, "/connect/token", HttpStatusCode.BadRequest, ("grant_type", "refresh_token"),
+            ("refresh_token", refreshed.GetProperty("refresh_token").GetString()!), ("client_id", ClientId));
+        Assert.Equal("invalid_grant", revoked.GetProperty("error").GetString());
+    }
+
+    [Fact]
+    public async Task DeniedDeviceRequestCannotBeRedeemed()
+    {
+        using var app = new SampleApp();
+        using var browser = await SignInAsync(app);
+        using var client = CreateApiClient(app);
+        var device = await OidcAsync(client, "/connect/device", HttpStatusCode.OK, ("client_id", ClientId));
+        var userCode = device.GetProperty("user_code").GetString()!;
+        using var denied = await PostAsync(browser, "/connect/verify/decision", ("user_code", userCode),
+            ("decision", "deny"));
+        Assert.Equal("/connect/verify?status=denied", Redirect(denied));
+        var result = await OidcAsync(client, "/connect/token", HttpStatusCode.BadRequest,
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("device_code", device.GetProperty("device_code").GetString()!), ("client_id", ClientId));
+        Assert.Equal("access_denied", result.GetProperty("error").GetString());
+    }
+
+    [Fact]
+    public async Task AuthorizationCodeFlowResumesAfterSignInAndRequiresPkce()
+    {
+        const string redirectUri = "http://127.0.0.1:43123/callback";
+        using var app = new SampleApp();
+        await app.SeedUserAsync();
+        using var browser = app.CreateBrowser();
+        using var client = CreateApiClient(app);
+        string Authorize(string? challenge, string redirect = redirectUri) =>
+            "/connect/authorize?" + string.Join('&', new Dictionary<string, string?>
+            {
+                ["client_id"] = ClientId, ["response_type"] = "code", ["redirect_uri"] = redirect,
+                ["scope"] = "openid offline_access", ["state"] = "sample-state",
+                ["code_challenge"] = challenge, ["code_challenge_method"] = challenge is null ? null : "S256"
+            }.Where(pair => pair.Value is not null).Select(pair => $"{pair.Key}={Uri.EscapeDataString(pair.Value!)}"));
+        var verifier = Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
+        var challenge = Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
+
+        using var anonymous = await browser.GetAsync(Authorize(challenge));
+        var login = Redirect(anonymous);
+        Assert.StartsWith("/Account/Login", login);
+        Assert.Contains(Uri.EscapeDataString("/connect/authorize?"), login);
+        using var signIn = await LoginAsync(browser);
+
+        using var unregistered = await browser.GetAsync(Authorize(challenge, "http://example.test/callback"));
+        Assert.Equal(HttpStatusCode.BadRequest, unregistered.StatusCode);
+        using var withoutPkce = await browser.GetAsync(Authorize(null));
+        Assert.Equal(HttpStatusCode.BadRequest, withoutPkce.StatusCode);
+        Assert.Contains("code_challenge", await withoutPkce.Content.ReadAsStringAsync());
+
+        async Task<string> GetCodeAsync()
+        {
+            using var response = await browser.GetAsync(Authorize(challenge));
+            var location = response.Headers.Location!;
+            Assert.Equal(redirectUri, location.GetLeftPart(UriPartial.Path));
+            var query = QueryHelpers.ParseQuery(location.Query);
+            Assert.Equal("sample-state", query["state"]);
+            return query["code"]!;
+        }
+        Task<JsonElement> RedeemAsync(string code, string codeVerifier, HttpStatusCode status) =>
+            OidcAsync(client, "/connect/token", status, ("grant_type", "authorization_code"), ("code", code),
+                ("redirect_uri", redirectUri), ("client_id", ClientId), ("code_verifier", codeVerifier));
+
+        var wrongVerifier = await RedeemAsync(await GetCodeAsync(), Base64UrlEncode(RandomNumberGenerator.GetBytes(32)),
+            HttpStatusCode.BadRequest);
+        Assert.Equal("invalid_grant", wrongVerifier.GetProperty("error").GetString());
+        var code = await GetCodeAsync();
+        var tokens = await RedeemAsync(code, verifier, HttpStatusCode.OK);
+        await AssertHistoryAsync(client, tokens.GetProperty("access_token").GetString()!);
+        var replay = await RedeemAsync(code, verifier, HttpStatusCode.BadRequest);
+        Assert.Equal("invalid_grant", replay.GetProperty("error").GetString());
+    }
+
+    [Fact]
+    public async Task RevokedOidcTokensStopWorkingImmediately()
+    {
+        using var app = new SampleApp();
+        using var browser = await SignInAsync(app);
+        using var client = CreateApiClient(app);
+        var device = await OidcAsync(client, "/connect/device", HttpStatusCode.OK,
+            ("client_id", ClientId), ("scope", "openid offline_access"));
+        using var approved = await PostAsync(browser, "/connect/verify/decision",
+            ("user_code", device.GetProperty("user_code").GetString()!), ("decision", "approve"));
+        var tokens = await OidcAsync(client, "/connect/token", HttpStatusCode.OK,
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("device_code", device.GetProperty("device_code").GetString()!), ("client_id", ClientId));
+        var accessToken = tokens.GetProperty("access_token").GetString()!;
+        var refreshToken = tokens.GetProperty("refresh_token").GetString()!;
+        async Task<HttpStatusCode> RevokeAsync(string token, string hint)
+        {
+            using var response = await client.PostAsync("/connect/revoke", new FormUrlEncodedContent(
+            [
+                KeyValuePair.Create("token", token), KeyValuePair.Create("token_type_hint", hint),
+                KeyValuePair.Create("client_id", ClientId)
+            ]));
+            return response.StatusCode;
+        }
+        async Task<HttpStatusCode> StatusAsync()
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "/api/auth/status");
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+            using var response = await client.SendAsync(request);
+            return response.StatusCode;
+        }
+
+        Assert.Equal(HttpStatusCode.NoContent, await StatusAsync());
+        Assert.Equal(HttpStatusCode.OK, await RevokeAsync(refreshToken, "refresh_token"));
+        var refresh = await OidcAsync(client, "/connect/token", HttpStatusCode.BadRequest,
+            ("grant_type", "refresh_token"), ("refresh_token", refreshToken), ("client_id", ClientId));
+        Assert.Equal("invalid_grant", refresh.GetProperty("error").GetString());
+        Assert.Equal(HttpStatusCode.OK, await RevokeAsync(accessToken, "access_token"));
+        Assert.Equal(HttpStatusCode.Unauthorized, await StatusAsync());
+        // Revoking again succeeds, so a repeated logout doesn't fail (RFC 7009).
+        Assert.Equal(HttpStatusCode.OK, await RevokeAsync(refreshToken, "refresh_token"));
+    }
+
+    private const string ClientId = "auth-sample-cli";
+
+    [Fact]
+    public async Task EmailConfirmationContinuesAPendingAuthorizationRequest()
+    {
+        const string redirectUri = "http://127.0.0.1:43123/callback";
+        using var app = new SampleApp();
+        await app.SeedUserAsync(emailConfirmed: false);
+        using var browser = app.CreateBrowser();
+        var verifier = Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
+        var authorize = "/connect/authorize?" + string.Join('&', new Dictionary<string, string>
+        {
+            ["client_id"] = ClientId, ["response_type"] = "code", ["redirect_uri"] = redirectUri,
+            ["scope"] = "openid offline_access", ["state"] = "sample-state", ["code_challenge_method"] = "S256",
+            ["code_challenge"] = Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)))
+        }.Select(pair => $"{pair.Key}={Uri.EscapeDataString(pair.Value)}"));
+
+        async Task<string> ConfirmAsync(string returnUrl)
+        {
+            await using var scope = app.Services.CreateAsyncScope();
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var user = (await users.FindByEmailAsync(Email))!;
+            var code = Base64UrlEncode(Encoding.UTF8.GetBytes(await users.GenerateEmailConfirmationTokenAsync(user)));
+            using var response = await browser.GetAsync(QueryHelpers.AddQueryString("/Account/ConfirmEmail",
+                new Dictionary<string, string?> { ["userId"] = user.Id, ["code"] = code, ["returnUrl"] = returnUrl }));
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var html = await response.Content.ReadAsStringAsync();
+            Assert.Contains("Thank you for confirming your email.", html);
+            return html;
+        }
+
+        Assert.DoesNotContain("Continue to sign in", await ConfirmAsync("//attacker.example/callback"));
+        var link = GetRenderedLink(browser, await ConfirmAsync(authorize), "Continue to sign in");
+        Assert.Equal("/Account/Login", link.AbsolutePath);
+
+        using var signIn = await PostAsync(browser, link.PathAndQuery, ("_handler", "login"),
+            ("Input.Email", Email), ("Input.Password", Password));
+        var resumed = Redirect(signIn);
+        Assert.StartsWith("/connect/authorize?", resumed);
+        using var callback = await browser.GetAsync(resumed);
+        var location = callback.Headers.Location!;
+        Assert.Equal(redirectUri, location.GetLeftPart(UriPartial.Path));
+        Assert.False(string.IsNullOrEmpty(QueryHelpers.ParseQuery(location.Query)["code"]));
+    }
+
+    private static HttpClient CreateApiClient(SampleApp app) => app.CreateClient(new()
+    {
+        BaseAddress = new Uri("https://localhost"), AllowAutoRedirect = false, HandleCookies = false
+    });
+
+    private static async Task<JsonElement> OidcAsync(HttpClient client, string path, HttpStatusCode expected,
+        params (string Name, string Value)[] fields)
+    {
+        using var response = await client.PostAsync(path,
+            new FormUrlEncodedContent(fields.Select(field => KeyValuePair.Create(field.Name, field.Value))));
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.True(expected == response.StatusCode, $"Expected {expected} but got {response.StatusCode}: {body}");
+        Assert.True(response.Headers.CacheControl?.NoStore);
+        using var document = JsonDocument.Parse(body);
+        return document.RootElement.Clone();
+    }
+
+    private static async Task AssertHistoryAsync(HttpClient client, string accessToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/api/auth/login-history");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        using var response = await client.SendAsync(request);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.NotEmpty((await response.Content.ReadFromJsonAsync<DateTimeOffset[]>())!);
+    }
+
+    private static string Base64UrlEncode(byte[] bytes) => WebEncoders.Base64UrlEncode(bytes);
+
     private static Uri GetRenderedLink(HttpClient browser, string html, string text)
     {
         var link = Regex.Match(html, $"""<a href="([^"]+)">\s*{Regex.Escape(text)}\s*</a>""");
@@ -425,7 +768,13 @@ public sealed class StepUpTests
         {
             builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
                 new Dictionary<string, string?> { ["ConnectionStrings:DefaultConnection"] = connectionString }));
-            builder.ConfigureServices(services => services.AddSingleton<TimeProvider>(Clock));
+            builder.ConfigureServices(services =>
+            {
+                services.Insert(0, ServiceDescriptor.Singleton<IHostedService>(provider =>
+                    new MigrateDatabase(this, provider)));
+                services.AddSingleton<TimeProvider>(Clock);
+                services.Configure<BearerTokenOptions>(IdentityConstants.BearerScheme, options => options.TimeProvider = Clock);
+            });
         }
 
         internal HttpClient CreateBrowser() => CreateClient(new()
@@ -434,14 +783,26 @@ public sealed class StepUpTests
             AllowAutoRedirect = false
         });
 
-        internal async Task<SeededFactors?> SeedUserAsync(bool useMfa = false)
+        // Runs before the app's hosted services so the console client registration finds a migrated database.
+        private sealed class MigrateDatabase(SampleApp app, IServiceProvider services) : IHostedService
         {
-            anchor = new SqliteConnection(connectionString);
-            await anchor.OpenAsync();
+            public async Task StartAsync(CancellationToken cancellationToken)
+            {
+                app.anchor = new SqliteConnection(app.connectionString);
+                await app.anchor.OpenAsync(cancellationToken);
+                await using var scope = services.CreateAsyncScope();
+                await scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().Database
+                    .MigrateAsync(cancellationToken);
+            }
+
+            public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
+        }
+
+        internal async Task<SeededFactors?> SeedUserAsync(bool useMfa = false, bool emailConfirmed = true)
+        {
             await using var scope = Services.CreateAsyncScope();
-            await scope.ServiceProvider.GetRequiredService<ApplicationDbContext>().Database.MigrateAsync();
             var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-            var user = new ApplicationUser { UserName = Email, Email = Email, EmailConfirmed = true };
+            var user = new ApplicationUser { UserName = Email, Email = Email, EmailConfirmed = emailConfirmed };
             var created = await users.CreateAsync(user, Password);
             Assert.True(created.Succeeded, string.Join("; ", created.Errors.Select(error => error.Description)));
             if (!useMfa) return null;

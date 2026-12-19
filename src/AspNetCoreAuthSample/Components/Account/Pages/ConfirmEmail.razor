@@ -7,14 +7,20 @@
 
 @inject UserManager<ApplicationUser> UserManager
 @inject IdentityRedirectManager RedirectManager
+@inject NavigationManager NavigationManager
 
 <PageTitle>Confirm email</PageTitle>
 
 <h1>Confirm email</h1>
 <StatusMessage Message="@statusMessage" />
+@if (continueUrl is not null)
+{
+    <p><a href="@continueUrl">Continue to sign in</a></p>
+}
 
 @code {
     private string? statusMessage;
+    private string? continueUrl;
 
     [CascadingParameter]
     private HttpContext HttpContext { get; set; } = default!;
@@ -24,6 +30,9 @@
 
     [SupplyParameterFromQuery]
     private string? Code { get; set; }
+
+    [SupplyParameterFromQuery]
+    private string? ReturnUrl { get; set; }
 
     protected override async Task OnInitializedAsync()
     {
@@ -44,6 +53,19 @@
             var code = Encoding.UTF8.GetString(WebEncoders.Base64UrlDecode(Code));
             var result = await UserManager.ConfirmEmailAsync(user, code);
             statusMessage = result.Succeeded ? "Thank you for confirming your email." : "Error confirming your email.";
+
+            // Registration started from a pending sign-in (such as the console client's browser flow) carries
+            // its return URL through confirmation, so the user can finish signing in where they left off.
+            if (result.Succeeded && IsLocalUrl(ReturnUrl))
+            {
+                continueUrl = NavigationManager.GetUriWithQueryParameters(
+                    NavigationManager.ToAbsoluteUri("Account/Login").AbsoluteUri,
+                    new Dictionary<string, object?> { ["ReturnUrl"] = ReturnUrl });
+            }
         }
     }
+
+    private static bool IsLocalUrl(string? url) =>
+        url is ['/', ..] && !url.StartsWith("//", StringComparison.Ordinal) &&
+        !url.StartsWith("/\\", StringComparison.Ordinal) && Uri.IsWellFormedUriString(url, UriKind.Relative);
 }

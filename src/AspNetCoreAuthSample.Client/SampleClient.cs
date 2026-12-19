@@ -1,0 +1,224 @@
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
+using AspNetCoreAuthSample.Client.Flows;
+
+namespace AspNetCoreAuthSample.Client;
+
+internal static class LoginFlows
+{
+    internal const string Browser = "browser";
+    internal const string Device = "device";
+    internal const string Password = "password";
+}
+
+// Runs commands: picks a login flow, stores the session, and calls the API, refreshing tokens once if needed.
+internal sealed class SampleClient(Uri server, SessionStore sessions, HttpClient http)
+{
+    internal static async Task<int> RunAsync(Func<SampleClient, Task> command)
+    {
+        var value = Environment.GetEnvironmentVariable("AUTH_SAMPLE_URL") ?? "https://localhost:7183";
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var server) || server.Scheme != Uri.UriSchemeHttps ||
+            server.AbsolutePath != "/" || server.Query.Length != 0 || server.Fragment.Length != 0 ||
+            server.UserInfo.Length != 0)
+        {
+            return Fail("AUTH_SAMPLE_URL must be an HTTPS origin without a path, query, or credentials.");
+        }
+
+        var profile = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (string.IsNullOrEmpty(profile))
+        {
+            return Fail("The current user's local application data directory is unavailable.");
+        }
+
+        using var http = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
+        {
+            BaseAddress = server
+        };
+        var sessions = new SessionStore(Path.Combine(profile, "AspNetCoreAuthSample", "client-session.json"));
+        try
+        {
+            await command(new SampleClient(server, sessions, http));
+            return 0;
+        }
+        catch (ClientException error)
+        {
+            return Fail(error.Message);
+        }
+        catch (OperationCanceledException error) when (error.InnerException is TimeoutException)
+        {
+            return Fail($"The request to {server.Authority} timed out.");
+        }
+        catch (OperationCanceledException)
+        {
+            return Fail("Canceled.");
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return Fail($"Could not access the terminal or local session: {error.Message}");
+        }
+        catch (JsonException)
+        {
+            return Fail("Invalid session or unexpected server response. Run client login to replace the saved session.");
+        }
+        catch (NotSupportedException)
+        {
+            return Fail("The server returned an unexpected response format.");
+        }
+        catch (HttpRequestException error)
+        {
+            return Fail(error.Message);
+        }
+    }
+
+    internal async Task LoginAsync(string? flow, CancellationToken cancellationToken)
+    {
+        flow ??= ConsolePrompts.ChooseFlow();
+        var tokens = flow switch
+        {
+            LoginFlows.Browser => await BrowserFlow.LoginAsync(http, server, cancellationToken),
+            LoginFlows.Device => await DeviceCodeFlow.LoginAsync(http, cancellationToken),
+            _ => await PasswordFlow.LoginAsync(http, server, cancellationToken)
+        };
+        await sessions.SaveAsync(new Session(server, flow, tokens.AccessToken, tokens.RefreshToken, tokens.ExpiresAt));
+        Console.WriteLine($"Signed in to {server.Authority} using the {Describe(flow)}.");
+    }
+
+    internal async Task LogoutAsync(CancellationToken cancellationToken)
+    {
+        if (!sessions.Exists)
+        {
+            Console.WriteLine("Not signed in.");
+            return;
+        }
+
+        Session session;
+        try
+        {
+            session = await sessions.LoadAsync(server, cancellationToken);
+        }
+        catch (Exception error) when (error is ClientException or JsonException)
+        {
+            sessions.Delete();
+            Console.WriteLine($"Deleted a saved session that couldn't be used with {server.Authority}. " +
+                "Its tokens weren't revoked.");
+            return;
+        }
+
+        if (session.Flow == LoginFlows.Password)
+        {
+            sessions.Delete();
+            Console.WriteLine($"Signed out of {server.Authority} on this device.");
+            Console.WriteLine("ASP.NET Core Identity bearer tokens can't be revoked. A copy of the access token stays " +
+                $"valid until {session.ExpiresAt.ToLocalTime():g}, and a copy of the refresh token works until it " +
+                "expires unless you change your password.");
+            return;
+        }
+
+        // Revoke before deleting so a failed logout leaves the session in place to retry.
+        try
+        {
+            await OpenIdConnect.RevokeAsync(http, session.RefreshToken, "refresh_token", cancellationToken);
+            await OpenIdConnect.RevokeAsync(http, session.AccessToken, "access_token", cancellationToken);
+        }
+        catch (ClientException error)
+        {
+            throw new ClientException($"{error.Message} The local session was kept; run client logout to try again.");
+        }
+        sessions.Delete();
+        Console.WriteLine($"Signed out of {server.Authority}. The server revoked this session's tokens.");
+    }
+
+    internal async Task ShowStatusAsync(CancellationToken cancellationToken)
+    {
+        var (response, session) = await GetAuthenticatedAsync("/api/auth/status", cancellationToken);
+        using (response)
+        {
+            EnsureStatus(response, HttpStatusCode.NoContent);
+        }
+        Console.WriteLine($"Signed in to {server.Authority} using the {Describe(session.Flow)}.");
+    }
+
+    internal async Task ShowLoginHistoryAsync(CancellationToken cancellationToken)
+    {
+        var (response, _) = await GetAuthenticatedAsync("/api/auth/login-history", cancellationToken);
+        using (response)
+        {
+            EnsureStatus(response, HttpStatusCode.OK);
+            var entries = await response.Content.ReadFromJsonAsync(ApiJsonContext.Default.DateTimeOffsetArray, cancellationToken)
+                ?? throw new JsonException("Missing login history.");
+            if (entries.Length == 0)
+            {
+                Console.WriteLine("No recent sign-ins recorded.");
+            }
+            foreach (var entry in entries)
+            {
+                Console.WriteLine(entry.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss 'UTC'", CultureInfo.InvariantCulture));
+            }
+        }
+    }
+
+    private async Task<(HttpResponseMessage Response, Session Session)> GetAuthenticatedAsync(string path,
+        CancellationToken cancellationToken)
+    {
+        var session = await sessions.LoadAsync(server, cancellationToken);
+        if (session.ExpiresAt > DateTimeOffset.UtcNow)
+        {
+            var response = await SendAsync(path, session.AccessToken, cancellationToken);
+            if (response.StatusCode != HttpStatusCode.Unauthorized)
+            {
+                return (response, session);
+            }
+            response.Dispose();
+        }
+
+        // Each flow refreshes through the endpoint that issued its tokens.
+        var tokens = session.Flow == LoginFlows.Password
+            ? await PasswordFlow.RefreshAsync(http, session.RefreshToken, cancellationToken)
+            : await OpenIdConnect.RefreshAsync(http, session.RefreshToken, cancellationToken);
+        var renewed = session with
+        {
+            AccessToken = tokens.AccessToken, RefreshToken = tokens.RefreshToken, ExpiresAt = tokens.ExpiresAt
+        };
+        await sessions.SaveAsync(renewed);
+        var retried = await SendAsync(path, renewed.AccessToken, cancellationToken);
+        if (retried.StatusCode == HttpStatusCode.Unauthorized)
+        {
+            retried.Dispose();
+            throw new ClientException("The server rejected the session. Run client login.");
+        }
+        return (retried, renewed);
+    }
+
+    private async Task<HttpResponseMessage> SendAsync(string path, string accessToken, CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, path);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+        return await http.SendAsync(request, cancellationToken);
+    }
+
+    private static void EnsureStatus(HttpResponseMessage response, HttpStatusCode expected)
+    {
+        if (response.StatusCode != expected)
+        {
+            throw new ClientException($"Request failed (HTTP {(int)response.StatusCode}).");
+        }
+    }
+
+    private static string Describe(string flow) => flow switch
+    {
+        LoginFlows.Browser => "browser flow (authorization code with PKCE)",
+        LoginFlows.Device => "device code flow",
+        _ => "password flow (ASP.NET Core Identity API)"
+    };
+
+    private static int Fail(string message)
+    {
+        Console.Error.WriteLine(message);
+        return 1;
+    }
+}
+
+internal sealed class ClientException(string message) : Exception(message);
