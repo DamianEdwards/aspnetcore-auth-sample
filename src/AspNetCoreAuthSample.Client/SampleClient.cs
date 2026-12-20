@@ -4,6 +4,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using AspNetCoreAuthSample.Client.Flows;
+using Spectre.Console;
 
 namespace AspNetCoreAuthSample.Client;
 
@@ -75,7 +76,7 @@ internal sealed partial class SampleClient(Uri server, SessionStore sessions, Ht
 
     internal async Task LoginAsync(string? flow, CancellationToken cancellationToken)
     {
-        flow ??= ConsolePrompts.ChooseFlow();
+        flow ??= ConsoleUi.ChooseFlow();
         var tokens = flow switch
         {
             LoginFlows.Browser => await BrowserFlow.LoginAsync(http, server, cancellationToken),
@@ -83,14 +84,14 @@ internal sealed partial class SampleClient(Uri server, SessionStore sessions, Ht
             _ => await PasswordFlow.LoginAsync(http, server, cancellationToken)
         };
         await sessions.SaveAsync(new Session(server, flow, tokens.AccessToken, tokens.RefreshToken, tokens.ExpiresAt));
-        Console.WriteLine($"Signed in to {server.Authority} using the {Describe(flow)}.");
+        ConsoleUi.Success($"Signed in to {server.Authority} using the {Describe(flow)}.");
     }
 
     internal async Task LogoutAsync(CancellationToken cancellationToken)
     {
         if (!sessions.Exists)
         {
-            Console.WriteLine("Not signed in.");
+            ConsoleUi.Line("Not signed in.");
             return;
         }
 
@@ -102,7 +103,7 @@ internal sealed partial class SampleClient(Uri server, SessionStore sessions, Ht
         catch (Exception error) when (error is ClientException or JsonException)
         {
             sessions.Delete();
-            Console.WriteLine($"Deleted a saved session that couldn't be used with {server.Authority}. " +
+            ConsoleUi.Notice($"Deleted a saved session that couldn't be used with {server.Authority}. " +
                 "Its tokens weren't revoked.");
             return;
         }
@@ -110,8 +111,8 @@ internal sealed partial class SampleClient(Uri server, SessionStore sessions, Ht
         if (session.Flow == LoginFlows.Password)
         {
             sessions.Delete();
-            Console.WriteLine($"Signed out of {server.Authority} on this device.");
-            Console.WriteLine("ASP.NET Core Identity bearer tokens can't be revoked. A copy of the access token stays " +
+            ConsoleUi.Success($"Signed out of {server.Authority} on this device.");
+            ConsoleUi.Notice("ASP.NET Core Identity bearer tokens can't be revoked. A copy of the access token stays " +
                 $"valid until {session.ExpiresAt.ToLocalTime():g}, and a copy of the refresh token works until it " +
                 "expires unless you change your password.");
             return;
@@ -128,7 +129,7 @@ internal sealed partial class SampleClient(Uri server, SessionStore sessions, Ht
             throw new ClientException($"{error.Message} The local session was kept; run client logout to try again.");
         }
         sessions.Delete();
-        Console.WriteLine($"Signed out of {server.Authority}. The server revoked this session's tokens.");
+        ConsoleUi.Success($"Signed out of {server.Authority}. The server revoked this session's tokens.");
     }
 
     internal async Task ShowStatusAsync(CancellationToken cancellationToken)
@@ -138,7 +139,7 @@ internal sealed partial class SampleClient(Uri server, SessionStore sessions, Ht
         {
             EnsureStatus(response, HttpStatusCode.NoContent);
         }
-        Console.WriteLine($"Signed in to {server.Authority} using the {Describe(session.Flow)}.");
+        ConsoleUi.Success($"Signed in to {server.Authority} using the {Describe(session.Flow)}.");
     }
 
     internal async Task ShowLoginHistoryAsync(CancellationToken cancellationToken)
@@ -151,29 +152,27 @@ internal sealed partial class SampleClient(Uri server, SessionStore sessions, Ht
                 cancellationToken) ?? throw new JsonException("Missing login history.");
             if (entries.Length == 0)
             {
-                Console.WriteLine("No recent sign-ins recorded.");
+                ConsoleUi.Line("No recent sign-ins recorded.");
                 return;
             }
 
-            string[][] rows =
-            [
-                ["Time (UTC)", "Result", "Method", "Client"],
-                .. entries.Select(entry => new[]
-                {
-                    entry.Time.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture),
-                    DescribeOutcome(entry.Outcome), DescribeMethod(entry.Method), entry.Client
-                })
-            ];
-            WriteTable(rows);
-        }
-    }
-
-    private static void WriteTable(string[][] rows)
-    {
-        var widths = Enumerable.Range(0, rows[0].Length).Select(column => rows.Max(row => row[column].Length)).ToArray();
-        foreach (var row in rows)
-        {
-            Console.WriteLine(string.Join("  ", row.Select((cell, column) => cell.PadRight(widths[column]))).TrimEnd());
+            // Text cells never parse markup, so server-supplied values such as the client name are safe.
+            var table = new Table().Border(TableBorder.Rounded)
+                .AddColumns("Time (UTC)", "Result", "Method", "Client");
+            foreach (var entry in entries)
+            {
+                table.AddRow(
+                    new Text(entry.Time.UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)),
+                    new Text(DescribeOutcome(entry.Outcome), entry.Outcome switch
+                    {
+                        "Succeeded" => Color.Green,
+                        "Denied" => Color.Yellow,
+                        _ => Color.Red
+                    }),
+                    new Text(DescribeMethod(entry.Method)),
+                    new Text(entry.Client));
+            }
+            ConsoleUi.Write(table);
         }
     }
 
@@ -272,7 +271,7 @@ internal sealed partial class SampleClient(Uri server, SessionStore sessions, Ht
                 "API tokens don't support. Sign in with client login --flow browser or --flow device.");
         }
 
-        Console.WriteLine("This command requires you to verify your identity again.");
+        ConsoleUi.Notice("This command requires you to verify your identity again.");
         var tokens = session.Flow == LoginFlows.Browser
             ? await BrowserFlow.LoginAsync(http, server, cancellationToken, challenge)
             : await DeviceCodeFlow.LoginAsync(http, cancellationToken, challenge);
@@ -319,7 +318,7 @@ internal sealed partial class SampleClient(Uri server, SessionStore sessions, Ht
 
     private static int Fail(string message)
     {
-        Console.Error.WriteLine(message);
+        ConsoleUi.Error(message);
         return 1;
     }
 }

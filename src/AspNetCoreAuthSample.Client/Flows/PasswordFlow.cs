@@ -9,26 +9,21 @@ internal static class PasswordFlow
 {
     internal static async Task<Tokens> LoginAsync(HttpClient http, Uri server, CancellationToken cancellationToken)
     {
-        if (Console.IsInputRedirected)
-        {
-            throw new ClientException("Password sign-in requires an interactive terminal so the password isn't echoed.");
-        }
-
-        Console.Write($"Email for {server.Authority}: ");
-        var email = Console.ReadLine()?.Trim();
+        ConsoleUi.RequireInteractive("Password sign-in requires an interactive terminal so the password isn't echoed.");
+        var email = ConsoleUi.Ask($"Email for {server.Authority}:");
         if (string.IsNullOrEmpty(email))
         {
             throw new ClientException("Email is required.");
         }
 
-        var password = ConsolePrompts.ReadSecret("Password: ");
+        var password = ConsoleUi.ReadSecret("Password:");
         using var login = await http.PostAsJsonAsync("/api/identity/login", new LoginRequest(email, password),
             ApiJsonContext.Default.LoginRequest, cancellationToken);
         if (login.StatusCode == HttpStatusCode.Unauthorized &&
             (await login.Content.ReadFromJsonAsync(ApiJsonContext.Default.LoginProblem, cancellationToken))?.Detail ==
             "RequiresTwoFactor")
         {
-            var twoFactorCode = ConsolePrompts.ReadSecret("Authenticator code: ").Replace(" ", "").Replace("-", "");
+            var twoFactorCode = ConsoleUi.ReadSecret("Authenticator code:").Replace(" ", "").Replace("-", "");
             using var mfa = await http.PostAsJsonAsync("/api/identity/login",
                 new LoginRequest(email, password, twoFactorCode), ApiJsonContext.Default.LoginRequest, cancellationToken);
             return await TokenResponses.ReadIdentityAsync(mfa, "Sign-in", cancellationToken);

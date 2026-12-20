@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Spectre.Console;
 
 namespace AspNetCoreAuthSample.Client;
 
@@ -17,18 +18,18 @@ internal sealed partial class SampleClient
             EnsureStatus(response, HttpStatusCode.OK);
             var status = await response.Content.ReadFromJsonAsync(ApiJsonContext.Default.MfaStatus, cancellationToken)
                 ?? throw new JsonException("Missing MFA status.");
-            Console.WriteLine($"Two-factor authentication: {(status.TwoFactorEnabled ? "on (authenticator app)" : "off")}");
+            ConsoleUi.Field("Two-factor authentication", status.TwoFactorEnabled ? "on (authenticator app)" : "off");
             if (status.TwoFactorEnabled)
             {
-                Console.WriteLine($"Recovery codes left: {status.RecoveryCodesLeft}");
+                ConsoleUi.Field("Recovery codes left", status.RecoveryCodesLeft.ToString(CultureInfo.InvariantCulture));
                 if (status.RecoveryCodesLeft <= 3)
                 {
-                    Console.WriteLine("Run client mfa reset-recovery-codes to get a new set.");
+                    ConsoleUi.Notice("Run client mfa reset-recovery-codes to get a new set.");
                 }
             }
             else
             {
-                Console.WriteLine("Set up an authenticator app in the web app to turn on two-factor authentication.");
+                ConsoleUi.Hint("Set up an authenticator app in the web app to turn on two-factor authentication.");
             }
         }
     }
@@ -37,10 +38,10 @@ internal sealed partial class SampleClient
     {
         // Fail on a missing session before asking for confirmation.
         await sessions.LoadAsync(server, cancellationToken);
-        if (!confirmed && !ConsolePrompts.Confirm(
+        if (!confirmed && !ConsoleUi.Confirm(
             "Generate new recovery codes? Your current recovery codes will stop working."))
         {
-            Console.WriteLine("Recovery codes weren't changed.");
+            ConsoleUi.Line("Recovery codes weren't changed.");
             return;
         }
 
@@ -55,11 +56,13 @@ internal sealed partial class SampleClient
             EnsureStatus(response, HttpStatusCode.OK);
             var codes = await response.Content.ReadFromJsonAsync(ApiJsonContext.Default.RecoveryCodes, cancellationToken)
                 ?? throw new JsonException("Missing recovery codes.");
-            Console.WriteLine("Your new recovery codes. Put them somewhere safe; each works once, and they won't be shown again:");
+            ConsoleUi.Success("Your new recovery codes:");
+            // Plain lines, so the codes are easy to copy.
             foreach (var code in codes.Codes)
             {
-                Console.WriteLine("  " + code);
+                ConsoleUi.Line("  " + code);
             }
+            ConsoleUi.Notice("Put them somewhere safe. Each works once, and they won't be shown again.");
         }
     }
 
@@ -71,26 +74,24 @@ internal sealed partial class SampleClient
             EnsureStatus(response, HttpStatusCode.OK);
             var credentials = await response.Content.ReadFromJsonAsync(ApiJsonContext.Default.Credentials,
                 cancellationToken) ?? throw new JsonException("Missing credentials.");
-            Console.WriteLine($"Password: {(credentials.HasPassword ? "set" : "not set")}");
-            Console.WriteLine();
+            ConsoleUi.Field("Password", credentials.HasPassword ? "set" : "not set");
             if (credentials.Passkeys.Length == 0)
             {
-                Console.WriteLine("Passkeys: none");
+                ConsoleUi.Field("Passkeys", "none");
             }
             else
             {
-                WriteTable([
-                    ["Passkey", "Created (UTC)"],
-                    .. credentials.Passkeys.Select(passkey => new[]
-                    {
-                        passkey.Name, passkey.CreatedAt.UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
-                    })
-                ]);
+                // Text cells never parse markup, so passkey names are shown exactly as stored.
+                var table = new Table().Border(TableBorder.Rounded).AddColumns("Passkey", "Created (UTC)");
+                foreach (var passkey in credentials.Passkeys)
+                {
+                    table.AddRow(new Text(passkey.Name),
+                        new Text(passkey.CreatedAt.UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)));
+                }
+                ConsoleUi.Write(table);
             }
-            Console.WriteLine();
-            Console.WriteLine(credentials.ExternalLogins.Length == 0
-                ? "External logins: none"
-                : "External logins: " + string.Join(", ", credentials.ExternalLogins));
+            ConsoleUi.Field("External logins",
+                credentials.ExternalLogins.Length == 0 ? "none" : string.Join(", ", credentials.ExternalLogins));
         }
     }
 

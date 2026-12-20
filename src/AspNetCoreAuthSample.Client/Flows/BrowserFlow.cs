@@ -24,10 +24,7 @@ internal static class BrowserFlow
             ("code_challenge", Base64Url.EncodeToString(SHA256.HashData(Encoding.ASCII.GetBytes(verifier))))
         }.Concat(stepUp?.RequestParameters ?? []).Select(pair => $"{pair.Item1}={Uri.EscapeDataString(pair.Item2)}")));
 
-        Console.WriteLine(stepUp is null
-            ? "Opening your browser to sign in. If it doesn't open, visit:"
-            : "Opening your browser to verify your identity. If it doesn't open, visit:");
-        Console.WriteLine(authorizeUri.AbsoluteUri);
+        ConsoleUi.ShowBrowserSignIn(stepUp is not null, authorizeUri);
         try
         {
             Process.Start(new ProcessStartInfo(authorizeUri.AbsoluteUri) { UseShellExecute = true })?.Dispose();
@@ -35,14 +32,14 @@ internal static class BrowserFlow
         catch (Exception failure) when (failure is System.ComponentModel.Win32Exception or InvalidOperationException)
         {
         }
-        Console.WriteLine("Waiting for the browser sign-in. Press Ctrl+C to cancel.");
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(Timeout);
         NameValueCollection callback;
         try
         {
-            callback = await listener.WaitForCallbackAsync(state, timeout.Token);
+            callback = await ConsoleUi.WaitAsync("Waiting for the browser sign-in.",
+                () => listener.WaitForCallbackAsync(state, timeout.Token));
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {

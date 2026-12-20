@@ -24,21 +24,22 @@ internal static class DeviceCodeFlow
             throw new JsonException("Missing device authorization response.");
         }
 
-        Console.WriteLine($"To {(stepUp is null ? "sign in" : "verify your identity")}, open {device.VerificationUri.AbsoluteUri} on any device and enter this code: {device.UserCode}");
-        if (device.VerificationUriComplete is { } complete)
-        {
-            Console.WriteLine($"Or open this link, which includes the code: {complete.AbsoluteUri}");
-        }
-        Console.WriteLine("Check that the code shown in your browser matches this one before you approve it.");
-        Console.WriteLine("Waiting for approval. Press Ctrl+C to cancel.");
+        ConsoleUi.ShowDeviceCode(stepUp is not null, device.VerificationUri, device.UserCode, device.VerificationUriComplete);
+        return await ConsoleUi.WaitAsync("Waiting for approval.", () => PollAsync(http, device, cancellationToken));
+    }
 
+    // Polls the token endpoint at the interval the server asks for, until the user approves or denies the request
+    // or the code expires.
+    private static async Task<Tokens> PollAsync(HttpClient http, DeviceAuthorization device,
+        CancellationToken cancellationToken)
+    {
         var interval = TimeSpan.FromSeconds(Math.Max(device.Interval, 5));
         var deadline = DateTimeOffset.UtcNow.AddSeconds(device.ExpiresIn);
         while (DateTimeOffset.UtcNow < deadline)
         {
             await Task.Delay(interval, cancellationToken);
             using var token = await OpenIdConnect.PostFormAsync(http, "/connect/token", cancellationToken,
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"), ("device_code", device.DeviceCode),
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"), ("device_code", device.DeviceCode!),
                 ("client_id", OpenIdConnect.ClientId));
             if (token.IsSuccessStatusCode)
             {
