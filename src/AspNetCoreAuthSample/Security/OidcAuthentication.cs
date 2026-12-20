@@ -63,6 +63,7 @@ internal static class OidcAuthentication
             });
 
         services.AddHostedService<ConsoleClientRegistration>();
+        services.AddScoped<OidcApprovals>();
     }
 
     internal static void MapOidcEndpoints(this WebApplication app)
@@ -79,7 +80,7 @@ internal static class OidcAuthentication
             // OpenIddict reads the approval form before endpoint filters run; validate explicitly in the handler.
             .DisableAntiforgery();
         connect.MapPost("/token", ExchangeAsync);
-        connect.MapPost("/verify/decision", DecideDeviceRequestAsync)
+        connect.MapMethods("/verify/decision", [HttpMethods.Get, HttpMethods.Post], DecideDeviceRequestAsync)
             .RequireAuthorization()
             // OpenIddict reads this form before endpoint filters run; validate explicitly in the handler.
             .DisableAntiforgery();
@@ -96,7 +97,7 @@ internal static class OidcAuthentication
 
     private static async Task<IResult> AuthorizeAsync(HttpContext context, ICsrfProtection csrf,
         UserManager<ApplicationUser> users, SignInManager<ApplicationUser> signIn, SignInActivity activity,
-        IOpenIddictApplicationManager applications, StepUpGrants grants, TimeProvider clock)
+        IOpenIddictApplicationManager applications, StepUpGrants grants, OidcApprovals approvals, TimeProvider clock)
     {
         var request = context.GetOpenIddictServerRequest()
             ?? throw new InvalidOperationException("The OpenID Connect request cannot be retrieved.");
@@ -128,8 +129,27 @@ internal static class OidcAuthentication
             return TypedResults.BadRequest();
         }
 
-        // A client that asks for step-up (acr_values) gets it through the web app's step-up page, which returns
-        // here. A verification older than max_age doesn't count.
+        // The request's own parameters, without this sample's approval and decision fields.
+        var parameters = (isDecision
+                ? context.Request.Form.Where(field => field.Key != "decision")
+                : context.Request.Query.AsEnumerable())
+            .Where(parameter => parameter.Key != OidcApprovals.ApprovalParameter)
+            .ToList();
+
+        // A decision the user made on the combined verify-and-approve step-up page for exactly this request.
+        OidcApprovals.Decision? combinedDecision = null;
+        if (!isDecision && context.Request.Query.ContainsKey(OidcApprovals.ApprovalParameter))
+        {
+            combinedDecision = await approvals.ClaimAsync(context, context.Request.Query[OidcApprovals.ApprovalParameter],
+                user.Id, OidcApprovals.AuthorizationTarget(parameters));
+            if (combinedDecision == OidcApprovals.Decision.Denied)
+            {
+                return await DenyAsync();
+            }
+        }
+
+        // A client that asks for step-up (acr_values) gets it through the web app's step-up page, which also asks
+        // the user to approve the sign-in and then returns here. A verification older than max_age doesn't count.
         OidcStepUp.Verification? verification = null;
         if (OidcStepUp.GetPurpose(request.GetAcrValues()) is { } purpose)
         {
@@ -137,30 +157,41 @@ internal static class OidcAuthentication
             if (verifiedAt is null ||
                 request.MaxAge is { } maxAge && clock.GetUtcNow() - verifiedAt > TimeSpan.FromSeconds(maxAge))
             {
-                var parameters = isDecision
-                    ? QueryString.Create(context.Request.Form.Where(field => field.Key != "decision"))
-                    : context.Request.QueryString;
-                return TypedResults.LocalRedirect(
-                    AccountStepUpChallenge.BuildUrl(context, purpose, "/connect/authorize" + parameters));
+                return TypedResults.LocalRedirect(await approvals.BeginAsync(context, user.Id,
+                    new(await GetClientNameAsync(applications, request.ClientId), purpose, UserCode: null),
+                    OidcApprovals.AuthorizationTarget(parameters), "/connect/authorize" + QueryString.Create(parameters)));
             }
             verification = new(purpose, verifiedAt.Value);
         }
 
         if (!isDecision)
         {
+            if (combinedDecision == OidcApprovals.Decision.Approved)
+            {
+                return await SignInAsync();
+            }
+
             // OpenIddict has already validated the client and redirect URI. The approval page posts the same
             // parameters back here with the user's decision.
-            return TypedResults.LocalRedirect($"~{ConsentPath}{context.Request.QueryString}");
+            return TypedResults.LocalRedirect($"~{ConsentPath}{QueryString.Create(parameters)}");
         }
         if ((string?)request["decision"] != "approve")
+        {
+            return await DenyAsync();
+        }
+
+        return await SignInAsync();
+
+        async Task<IResult> SignInAsync() =>
+            TypedResults.SignIn(await CreatePrincipalAsync(signIn, user, request.GetScopes(), verification),
+                authenticationScheme: OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+
+        async Task<IResult> DenyAsync()
         {
             await activity.RecordAsync(user.Id, SignInOutcome.Denied, SignInMethod.BrowserFlow,
                 await GetClientNameAsync(applications, request.ClientId));
             return Forbid(Errors.AccessDenied, "The user denied the sign-in.");
         }
-
-        return TypedResults.SignIn(await CreatePrincipalAsync(signIn, user, request.GetScopes(), verification),
-            authenticationScheme: OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
     }
 
     private static async Task<IResult> ExchangeAsync(HttpContext context, SignInManager<ApplicationUser> signIn,
@@ -204,14 +235,19 @@ internal static class OidcAuthentication
 
     private static async Task<IResult> DecideDeviceRequestAsync(HttpContext context, ICsrfProtection csrf,
         UserManager<ApplicationUser> users, SignInManager<ApplicationUser> signIn, SignInActivity activity,
-        IOpenIddictApplicationManager applications, StepUpGrants grants, [FromForm] string? decision,
-        [FromForm(Name = "user_code")] string? userCode)
+        IOpenIddictApplicationManager applications, StepUpGrants grants, OidcApprovals approvals)
     {
-        if (!(await csrf.ValidateAsync(context)).IsAllowed)
+        // POST is the approval page's form. GET resumes after the combined verify-and-approve step-up page and only
+        // acts on a decision recorded there, which is unguessable, single-use, and bound to this session.
+        var isPost = HttpMethods.IsPost(context.Request.Method);
+        if (isPost && !(await csrf.ValidateAsync(context)).IsAllowed)
         {
             return TypedResults.BadRequest();
         }
 
+        var request = context.GetOpenIddictServerRequest()
+            ?? throw new InvalidOperationException("The OpenID Connect request cannot be retrieved.");
+        var userCode = request.UserCode ?? "";
         var result = await context.AuthenticateAsync(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
         if (string.IsNullOrEmpty(result.Principal?.GetClaim(Claims.ClientId)))
         {
@@ -223,10 +259,25 @@ internal static class OidcAuthentication
             return TypedResults.Challenge(authenticationSchemes: [IdentityConstants.ApplicationScheme]);
         }
 
-        if (decision != "approve")
+        bool approved;
+        if (isPost)
         {
-            await activity.RecordAsync(user.Id, SignInOutcome.Denied, SignInMethod.DeviceFlow,
-                await GetClientNameAsync(applications, result.Principal.GetClaim(Claims.ClientId)));
+            approved = context.Request.Form["decision"] == "approve";
+        }
+        else if (await approvals.ClaimAsync(context, context.Request.Query[OidcApprovals.ApprovalParameter], user.Id,
+            OidcApprovals.DeviceTarget(userCode)) is { } combinedDecision)
+        {
+            approved = combinedDecision == OidcApprovals.Decision.Approved;
+        }
+        else
+        {
+            return TypedResults.LocalRedirect($"~{VerificationPath}?user_code={Uri.EscapeDataString(userCode)}");
+        }
+
+        var clientName = await GetClientNameAsync(applications, result.Principal.GetClaim(Claims.ClientId));
+        if (!approved)
+        {
+            await activity.RecordAsync(user.Id, SignInOutcome.Denied, SignInMethod.DeviceFlow, clientName);
             return TypedResults.Forbid(new AuthenticationProperties { RedirectUri = $"{VerificationPath}?status=denied" },
                 [OpenIddictServerAspNetCoreDefaults.AuthenticationScheme]);
         }
@@ -238,8 +289,8 @@ internal static class OidcAuthentication
         {
             if (await grants.GetVerificationTimeAsync(context, purpose) is not { } verifiedAt)
             {
-                return TypedResults.LocalRedirect(AccountStepUpChallenge.BuildUrl(context, purpose,
-                    $"{VerificationPath}?user_code={Uri.EscapeDataString(userCode ?? "")}"));
+                return TypedResults.LocalRedirect(await BeginDeviceApprovalAsync(context, approvals, user.Id,
+                    new(clientName, purpose, userCode)));
             }
             verification = new(purpose, verifiedAt);
         }
@@ -249,6 +300,12 @@ internal static class OidcAuthentication
             new AuthenticationProperties { RedirectUri = $"{VerificationPath}?status=approved" },
             OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
     }
+
+    // Sends the user to the combined verify-and-approve step-up page for a device sign-in.
+    internal static Task<string> BeginDeviceApprovalAsync(HttpContext context, OidcApprovals approvals, string userId,
+        OidcApprovals.PendingSignIn signIn) =>
+        approvals.BeginAsync(context, userId, signIn, OidcApprovals.DeviceTarget(signIn.UserCode!),
+            $"{VerificationDecisionPath}?user_code={Uri.EscapeDataString(signIn.UserCode!)}");
 
     private static async Task<string> GetClientNameAsync(IOpenIddictApplicationManager applications, string? clientId) =>
         clientId is { Length: > 0 } && await applications.FindByClientIdAsync(clientId) is { } application

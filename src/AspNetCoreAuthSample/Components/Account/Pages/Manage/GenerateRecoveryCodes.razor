@@ -1,5 +1,5 @@
 ﻿@page "/Account/Manage/GenerateRecoveryCodes"
-@attribute [Microsoft.AspNetCore.Authorization.Authorize(Policy = StepUpAuthentication.MfaManagement)]
+@attribute [Microsoft.AspNetCore.Authorization.Authorize(Policy = StepUpAuthentication.AccountSecurity)]
 
 @using Microsoft.AspNetCore.Identity
 @using AspNetCoreAuthSample.Data

@@ -25,6 +25,13 @@ logout.SetAction((_, cancellationToken) =>
     SampleClient.RunAsync(client => client.LogoutAsync(cancellationToken)));
 root.Subcommands.Add(logout);
 
+var hello = new Command("hello",
+    "Call an API that only requires you to be signed in, like the web app's Auth Required page. Works with any " +
+    "sign-in flow and never asks you to verify your identity again.");
+hello.SetAction((_, cancellationToken) =>
+    SampleClient.RunAsync(client => client.SayHelloAsync(cancellationToken)));
+root.Subcommands.Add(hello);
+
 var status = new Command("status", "Check whether your session is valid.");
 status.SetAction((_, cancellationToken) =>
     SampleClient.RunAsync(client => client.ShowStatusAsync(cancellationToken)));
@@ -35,10 +42,11 @@ history.SetAction((_, cancellationToken) =>
     SampleClient.RunAsync(client => client.ShowLoginHistoryAsync(cancellationToken)));
 root.Subcommands.Add(new Command("auth", "Inspect your sign-in session.") { Subcommands = { status, history } });
 
-// Account management. Each command needs a recent identity verification, as the matching web page does.
+// Account management. Each command needs a recent identity verification, as the web app's account security pages
+// do. One verification covers all of them, and auth login-history, for 5 minutes.
 var mfaStatus = new Command("status",
-    "Show your two-factor authentication settings and how many recovery codes are left. Requires your password " +
-    "and, with two-factor authentication on, an authenticator code within the last 5 minutes.");
+    "Show your two-factor authentication settings and how many recovery codes are left. Requires you to have " +
+    "verified your identity in the last 5 minutes; the client asks you to if needed.");
 mfaStatus.SetAction((_, cancellationToken) =>
     SampleClient.RunAsync(client => client.ShowMfaStatusAsync(cancellationToken)));
 var yes = new Option<bool>("--yes") { Description = "Don't ask for confirmation." };
@@ -50,8 +58,8 @@ resetCodes.SetAction((result, cancellationToken) =>
 root.Subcommands.Add(new Command("mfa", "Manage two-factor authentication.") { Subcommands = { mfaStatus, resetCodes } });
 
 var credentialsList = new Command("list",
-    "List your sign-in credentials: password, passkeys, and external logins. Requires your password and, with " +
-    "two-factor authentication on, an authenticator code (or a passkey) within the last 5 minutes.");
+    "List your sign-in credentials: password, passkeys, and external logins. Requires the same verification as " +
+    "mfa status.");
 credentialsList.SetAction((_, cancellationToken) =>
     SampleClient.RunAsync(client => client.ShowCredentialsAsync(cancellationToken)));
 root.Subcommands.Add(new Command("credentials", "View your sign-in credentials.") { Subcommands = { credentialsList } });

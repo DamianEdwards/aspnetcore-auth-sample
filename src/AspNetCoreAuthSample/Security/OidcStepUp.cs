@@ -14,9 +14,7 @@ namespace AspNetCoreAuthSample.Security;
 // auth_time say how and when the user verified. The API then checks those claims, as the web pages check grants.
 internal static class OidcStepUp
 {
-    internal const string RecentSignInsAcr = "urn:aspnetcore-auth-sample:step-up:recent-sign-ins";
-    internal const string MfaManagementAcr = "urn:aspnetcore-auth-sample:step-up:mfa-management";
-    internal const string CredentialsAcr = "urn:aspnetcore-auth-sample:step-up:credentials";
+    internal const string AccountSecurityAcr = "urn:aspnetcore-auth-sample:step-up:account-security";
     internal const string AcrClaim = "acr";
     internal const string AuthTimeClaim = "auth_time";
     // Private claim (no destination) that carries a device authorization request's acr_values to the approval page.
@@ -24,14 +22,11 @@ internal static class OidcStepUp
 
     internal sealed record Verification(StepUpPurpose Purpose, DateTimeOffset VerifiedAt);
 
-    // Clients can request the freshness-based policies, which authorize any number of calls for five minutes.
-    // Each acr satisfies only its own policy, as each web grant does. Operation-bound password changes aren't
-    // available to clients.
+    // Clients can request the freshness-based account security policy, which authorizes any number of calls for
+    // five minutes, as the web grant does. Operation-bound password changes aren't available to clients.
     private static readonly Dictionary<string, StepUpPurpose> Purposes = new(StringComparer.Ordinal)
     {
-        [RecentSignInsAcr] = StepUpPurpose.RecentSignIns,
-        [MfaManagementAcr] = StepUpPurpose.MfaManagement,
-        [CredentialsAcr] = StepUpPurpose.Credentials
+        [AccountSecurityAcr] = StepUpPurpose.AccountSecurity
     };
 
     // The first supported value, in the client's order of preference (OpenID Connect Core §3.1.2.1).
@@ -47,10 +42,9 @@ internal static class OidcStepUp
     // so users should see the elevated access before they verify and approve.
     internal static string DescribeAccess(StepUpPurpose purpose) => purpose switch
     {
-        StepUpPurpose.RecentSignIns => "view your recent sign-in activity",
-        StepUpPurpose.MfaManagement =>
-            "view your two-factor authentication settings and generate new recovery codes, which replace your current ones",
-        StepUpPurpose.Credentials => "view your sign-in credentials: password status, passkeys, and external logins",
+        StepUpPurpose.AccountSecurity =>
+            "view your recent sign-in activity, two-factor authentication settings, and sign-in credentials, " +
+            "and generate new recovery codes, which replace your current ones",
         _ => throw new ArgumentOutOfRangeException(nameof(purpose), purpose, "Clients can't request this step-up.")
     };
 

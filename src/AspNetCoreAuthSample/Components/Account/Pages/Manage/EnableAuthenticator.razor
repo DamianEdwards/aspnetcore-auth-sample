@@ -1,5 +1,5 @@
 ﻿@page "/Account/Manage/EnableAuthenticator"
-@attribute [Microsoft.AspNetCore.Authorization.Authorize(Policy = StepUpAuthentication.MfaManagement)]
+@attribute [Microsoft.AspNetCore.Authorization.Authorize(Policy = StepUpAuthentication.AccountSecurity)]
 
 @using System.ComponentModel.DataAnnotations
 @using System.Globalization
@@ -10,6 +10,7 @@
 @using QRCoder
 
 @inject UserManager<ApplicationUser> UserManager
+@inject IUserStore<ApplicationUser> UserStore
 @inject SignInManager<ApplicationUser> SignInManager
 @inject UrlEncoder UrlEncoder
 @inject IdentityRedirectManager RedirectManager
@@ -110,7 +111,16 @@ else
 
         if (await UserManager.GetAuthenticatorKeyAsync(user) is not { Length: > 0 } key)
         {
-            throw new InvalidOperationException("Step-up verification did not initialize the authenticator setup key.");
+            // Create the first setup key through the store: UserManager.ResetAuthenticatorKeyAsync also changes the
+            // security stamp, which would cancel the account security grant that let the user open this page. An
+            // unconfirmed key isn't a credential, so the stamp doesn't need to change until MFA is turned on.
+            key = UserManager.GenerateNewAuthenticatorKey();
+            await ((IUserAuthenticatorKeyStore<ApplicationUser>)UserStore).SetAuthenticatorKeyAsync(user, key,
+                HttpContext.RequestAborted);
+            if (!(await UserManager.UpdateAsync(user)).Succeeded)
+            {
+                throw new InvalidOperationException("The authenticator setup key could not be created.");
+            }
         }
 
         sharedKey = FormatKey(key);

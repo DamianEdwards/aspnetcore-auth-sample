@@ -1,5 +1,6 @@
 ﻿@page "/Account/Manage/Passkeys"
-@attribute [Microsoft.AspNetCore.Authorization.Authorize(Policy = StepUpAuthentication.Credentials)]
+@attribute [Microsoft.AspNetCore.Authorization.Authorize(Policy = StepUpAuthentication.AccountSecurity)]
+@attribute [StepUpDestination("passkeys")]
 
 @using AspNetCoreAuthSample.Data
 @using Microsoft.AspNetCore.Identity

@@ -77,7 +77,7 @@ internal static class IdentityComponentsEndpointRouteBuilderExtensions
                 DisplayName = userName
             });
             return TypedResults.Content(optionsJson, contentType: "application/json");
-        }).RequireAuthorization(StepUpAuthentication.Credentials);
+        }).RequireAuthorization(StepUpAuthentication.AccountSecurity);
 
         accountGroup.MapPost("/PasskeyRequestOptions", [RequireAntiforgeryToken] async (
             HttpContext context,
@@ -138,7 +138,7 @@ internal static class IdentityComponentsEndpointRouteBuilderExtensions
 
             var properties = signInManager.ConfigureExternalAuthenticationProperties(provider, redirectUrl, signInManager.UserManager.GetUserId(context.User));
             return TypedResults.Challenge(properties, [provider]);
-        }).RequireAuthorization(StepUpAuthentication.Credentials);
+        }).RequireAuthorization(StepUpAuthentication.AccountSecurity);
 
         var loggerFactory = endpoints.ServiceProvider.GetRequiredService<ILoggerFactory>();
         var downloadLogger = loggerFactory.CreateLogger("DownloadPersonalData");

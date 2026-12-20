@@ -142,6 +142,20 @@ internal sealed partial class SampleClient(Uri server, SessionStore sessions, Ht
         ConsoleUi.Success($"Signed in to {server.Authority} using the {Describe(session.Flow)}.");
     }
 
+    // Calls an API that only requires a signed-in user, like the web app's Auth Required page: any session works,
+    // including the password flow, and no step-up is needed.
+    internal async Task SayHelloAsync(CancellationToken cancellationToken)
+    {
+        var (response, _) = await SendAuthenticatedAsync(HttpMethod.Get, "/api/hello", cancellationToken);
+        using (response)
+        {
+            EnsureStatus(response, HttpStatusCode.OK);
+            var hello = await response.Content.ReadFromJsonAsync(ApiJsonContext.Default.Hello, cancellationToken)
+                ?? throw new JsonException("Missing greeting.");
+            ConsoleUi.Success($"You are authenticated. Hello {hello.UserName}!");
+        }
+    }
+
     internal async Task ShowLoginHistoryAsync(CancellationToken cancellationToken)
     {
         var (response, _) = await SendAuthenticatedAsync(HttpMethod.Get, "/api/auth/login-history", cancellationToken);
@@ -200,6 +214,8 @@ internal sealed partial class SampleClient(Uri server, SessionStore sessions, Ht
         "DeviceFlow" => "Device code flow",
         _ => method
     };
+
+    internal sealed record Hello(string UserName);
 
     internal sealed record LoginHistoryEntry(DateTimeOffset Time, string Outcome, string Method, string Client);
 

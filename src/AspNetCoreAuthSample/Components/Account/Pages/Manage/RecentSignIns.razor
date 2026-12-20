@@ -1,5 +1,6 @@
 @page "/Account/Manage/RecentSignIns"
-@attribute [Microsoft.AspNetCore.Authorization.Authorize(Policy = StepUpAuthentication.RecentSignIns)]
+@attribute [Microsoft.AspNetCore.Authorization.Authorize(Policy = StepUpAuthentication.AccountSecurity)]
+@attribute [StepUpDestination("recent-sign-ins")]
 
 @using AspNetCoreAuthSample.Data
 @using Microsoft.AspNetCore.Identity

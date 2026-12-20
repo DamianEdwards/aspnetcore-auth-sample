@@ -69,14 +69,14 @@ else
         var hasPassword = await UserManager.HasPasswordAsync(currentUser);
         var mayReplace = mfaEnabled &&
             (await Grants.IsAuthorizedAsync(HttpContext, StepUpPurpose.AuthenticatorRecovery) ||
-                await Grants.IsAuthorizedAsync(HttpContext, StepUpPurpose.MfaManagement));
+                await Grants.IsAuthorizedAsync(HttpContext, StepUpPurpose.AccountSecurity));
         var mayEnrollWithPasskey = !mfaEnabled && !hasPassword &&
-            await Grants.IsAuthorizedAsync(HttpContext, StepUpPurpose.Credentials);
+            await Grants.IsAuthorizedAsync(HttpContext, StepUpPurpose.AccountSecurity);
         if (!mayReplace && !mayEnrollWithPasskey)
         {
             if (HttpMethods.IsGet(HttpContext.Request.Method) && !mfaEnabled && !hasPassword)
             {
-                RedirectManager.RedirectTo("Account/Manage/StepUp/credentials", new() { ["destination"] = "enroll-authenticator" });
+                RedirectManager.RedirectTo("Account/Manage/StepUp/account-security", new() { ["destination"] = "enroll-authenticator" });
                 return;
             }
             HttpContext.Response.StatusCode = StatusCodes.Status403Forbidden;

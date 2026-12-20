@@ -10,27 +10,41 @@
 @inject CredentialPasskeyVerification PasskeyVerification
 @inject IdentityRedirectManager RedirectManager
 @inject NavigationManager NavigationManager
+@inject OidcApprovals Approvals
 
-<PageTitle>Verify your identity</PageTitle>
+<PageTitle>@(pendingSignIn is null ? "Verify your identity" : "Verify and approve sign-in")</PageTitle>
 
-<h3>Verify your identity</h3>
+<h3>@(pendingSignIn is null ? "Verify your identity" : "Verify and approve sign-in")</h3>
 <StatusMessage Message="@message" />
+@if (pendingSignIn is not null)
+{
+    <p>
+        <strong>@pendingSignIn.ClientName</strong> is requesting access to your account and asks to
+        <strong>@OidcStepUp.DescribeAccess(pendingSignIn.Purpose)</strong> for the next five minutes.
+    </p>
+    @if (!string.IsNullOrEmpty(pendingSignIn.UserCode))
+    {
+        <p>Confirm that this code matches the one shown on your device: <kbd>@pendingSignIn.UserCode</kbd></p>
+    }
+    <p class="text-danger">
+        Approve only if you started this sign-in yourself.@(string.IsNullOrEmpty(pendingSignIn.UserCode) ? "" : " Never approve a code someone else sent you.")
+    </p>
+}
 @if (user is not null)
 {
     <VerifyIdentityForm Description="@VerificationDescription"
+                        SubmitLabel="@(pendingSignIn is null ? "Verify" : "Verify and approve")"
                         AskForPassword="@(canUseStandardFactors && requiresPassword)"
                         AskForAuthenticatorCode="@(canUseStandardFactors && requiresAuthenticator)"
                         OfferPasskey="canUsePasskey"
-                        OnVerify="VerifyAsync">
-        <AlternativeMethod>
-            @if (canChooseActivityMethod)
-            {
-                <a href="@NavigationManager.GetUriWithQueryParameter("method", requiresPassword ? "authenticator" : "password")">
-                    @(requiresPassword ? "Use authenticator code instead" : "Use password instead")
-                </a>
-            }
-        </AlternativeMethod>
-    </VerifyIdentityForm>
+                        OnVerify="VerifyAsync" />
+}
+@if (pendingSignIn is not null)
+{
+    <form method="post" @formname="deny-sign-in" @onsubmit="Deny" class="mt-3">
+        <AntiforgeryToken />
+        <button type="submit" class="btn btn-secondary">Deny</button>
+    </form>
 }
 
 @code {
@@ -40,12 +54,10 @@
     [SupplyParameterFromQuery]
     private string? Destination { get; set; }
 
-    [SupplyParameterFromQuery]
-    private string? Method { get; set; }
 
-    // A pending sign-in for an app (OpenID Connect) that asked for recent verification.
-    [SupplyParameterFromQuery]
-    private string? ReturnUrl { get; set; }
+    // A pending app sign-in (OpenID Connect) that asked for recent verification; see OidcApprovals.
+    [SupplyParameterFromQuery(Name = OidcApprovals.RequestParameter)]
+    private string? ApprovalRequest { get; set; }
 
     [CascadingParameter]
     private HttpContext HttpContext { get; set; } = default!;
@@ -59,19 +71,18 @@
     private bool requiresAuthenticator;
     private bool canUseStandardFactors;
     private bool canUsePasskey;
-    private bool canChooseActivityMethod;
+
     private string sessionId = "";
+    private string? userId;
+    private OidcApprovals.PendingSignIn? pendingSignIn;
     private string? message;
 
     private string VerificationDescription => purpose switch
     {
-        _ when AccountStepUpChallenge.IsOidcReturnUrl(ReturnUrl) =>
-            $"An app you're signing in to asks to {OidcStepUp.DescribeAccess(purpose)} for the next five minutes. " +
-            "Verify your identity to continue. You'll then return to the sign-in to approve or deny it.",
+        _ when pendingSignIn is not null => "Verify your identity to approve this sign-in.",
         StepUpPurpose.PasswordChange => "Verify your identity to authorize one password change within five minutes.",
-        StepUpPurpose.RecentSignIns => "Verify your identity to view recent sign-in activity for the next five minutes.",
-        StepUpPurpose.Credentials => "Verify your identity to manage sign-in credentials for the next five minutes.",
-        _ => "Verify your identity to manage two-factor authentication for the next five minutes."
+        _ => "Verify your identity to view sign-in activity and manage two-factor authentication and sign-in " +
+            "credentials for the next five minutes."
     };
 
     protected override async Task OnInitializedAsync()
@@ -79,10 +90,8 @@
         HttpContext.Response.Headers.CacheControl = "no-store";
         StepUpPurpose? requestedPurpose = Purpose switch
         {
-            "mfa-management" => StepUpPurpose.MfaManagement,
+            "account-security" => StepUpPurpose.AccountSecurity,
             "password-change" => StepUpPurpose.PasswordChange,
-            "recent-sign-ins" => StepUpPurpose.RecentSignIns,
-            "credentials" => StepUpPurpose.Credentials,
             _ => null
         };
         if (requestedPurpose is not { } validPurpose)
@@ -109,20 +118,27 @@
         }
 
         sessionId = currentSession;
-        var hasAuthenticator = await UserManager.GetTwoFactorEnabledAsync(user);
-        var hasPassword = await UserManager.HasPasswordAsync(user);
-        canChooseActivityMethod = purpose == StepUpPurpose.RecentSignIns && hasAuthenticator && hasPassword;
-        var useActivityPassword = canChooseActivityMethod && Method == "password";
-        requiresAuthenticator = hasAuthenticator && !useActivityPassword;
-        requiresPassword = purpose != StepUpPurpose.RecentSignIns || !requiresAuthenticator;
-        canUsePasskey = purpose == StepUpPurpose.Credentials && (await UserManager.GetPasskeysAsync(user)).Count > 0;
-        canUseStandardFactors = !requiresPassword || hasPassword;
-        if (purpose == StepUpPurpose.MfaManagement && !requiresAuthenticator && !canUseStandardFactors &&
-            HttpMethods.IsGet(HttpContext.Request.Method) && !AccountStepUpChallenge.IsOidcReturnUrl(ReturnUrl))
+        if (ApprovalRequest is not null)
         {
-            RedirectManager.RedirectTo("Account/Manage/ReplaceAuthenticator");
-            return;
+            // Show only what the server recorded for this session's pending sign-in, never details from the URL.
+            OidcAuthentication.SetApprovalPageHeaders(HttpContext.Response);
+            pendingSignIn = Approvals.Find(ApprovalRequest, sessionId, user.Id);
+            if (pendingSignIn?.Purpose != purpose)
+            {
+                pendingSignIn = null;
+                user = null;
+                message = "Error: This sign-in request is invalid or has expired. Start signing in again from the app.";
+                return;
+            }
+            userId = user.Id;
         }
+
+        // Either a fresh, user-verified passkey assertion (phishing-resistant, and already two factors: the device
+        // plus its PIN or biometric), or the password plus an authenticator code if MFA is on.
+        requiresPassword = true;
+        requiresAuthenticator = await UserManager.GetTwoFactorEnabledAsync(user);
+        canUseStandardFactors = await UserManager.HasPasswordAsync(user);
+        canUsePasskey = (await UserManager.GetPasskeysAsync(user)).Count > 0;
         if (!canUseStandardFactors && !canUsePasskey)
         {
             user = null;
@@ -131,7 +147,7 @@
                 RedirectManager.RedirectTo("Account/Manage/SetPassword");
                 return;
             }
-            message = "Error: This verification flow requires an account with a password.";
+            message = "Error: Verifying your identity requires a password or a passkey.";
             return;
         }
     }
@@ -189,15 +205,6 @@
             return;
         }
 
-        // Create the initial setup key before issuing the grant: setting the key changes the security stamp.
-        if (purpose == StepUpPurpose.MfaManagement && !requiresAuthenticator &&
-            string.IsNullOrEmpty(await UserManager.GetAuthenticatorKeyAsync(user)) &&
-            !(await UserManager.ResetAuthenticatorKeyAsync(user)).Succeeded)
-        {
-            message = "Error: The authenticator setup key could not be initialized. Try again.";
-            return;
-        }
-
         if (stampBeforeVerification != await UserManager.GetSecurityStampAsync(user))
         {
             await SignInManager.RefreshSignInAsync(user);
@@ -209,23 +216,39 @@
             RedirectManager.RedirectTo("Account/Manage/ChangePassword", new() { ["operation"] = id.ToString("N") });
             return;
         }
-        if (AccountStepUpChallenge.IsOidcReturnUrl(ReturnUrl))
+        if (pendingSignIn is not null)
         {
-            RedirectManager.RedirectTo(ReturnUrl);
+            // Verifying here also approves the pending sign-in, which then resumes without a separate approval page.
+            ResumeSignIn(OidcApprovals.Decision.Approved);
             return;
         }
-        RedirectManager.RedirectTo(purpose switch
+        RedirectManager.RedirectTo(Destination switch
         {
-            StepUpPurpose.RecentSignIns => "Account/Manage/RecentSignIns",
-            StepUpPurpose.Credentials => Destination switch
-            {
-                "email" => "Account/Manage/Email",
-                "external" => "Account/Manage/ExternalLogins",
-                "set-password" => "Account/Manage/SetPassword",
-                "enroll-authenticator" => "Account/Manage/ReplaceAuthenticator",
-                _ => "Account/Manage/Passkeys"
-            },
+            "recent-sign-ins" => "Account/Manage/RecentSignIns",
+            "passkeys" => "Account/Manage/Passkeys",
+            "email" => "Account/Manage/Email",
+            "external" => "Account/Manage/ExternalLogins",
+            "set-password" => "Account/Manage/SetPassword",
+            "enroll-authenticator" => "Account/Manage/ReplaceAuthenticator",
             _ => "Account/Manage/TwoFactorAuthentication"
         });
+    }
+
+    private void Deny()
+    {
+        if (pendingSignIn is not null)
+        {
+            ResumeSignIn(OidcApprovals.Decision.Denied);
+        }
+    }
+
+    private void ResumeSignIn(OidcApprovals.Decision decision)
+    {
+        if (Approvals.Decide(ApprovalRequest, sessionId, userId!, decision) is not { } resumeUrl)
+        {
+            message = "Error: This sign-in request is invalid or has expired. Start signing in again from the app.";
+            return;
+        }
+        RedirectManager.RedirectTo(resumeUrl);
     }
 }

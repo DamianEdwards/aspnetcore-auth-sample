@@ -1,5 +1,5 @@
 ﻿@page "/Account/Manage/ExternalLogins"
-@attribute [Microsoft.AspNetCore.Authorization.Authorize(Policy = StepUpAuthentication.Credentials)]
+@attribute [Microsoft.AspNetCore.Authorization.Authorize(Policy = StepUpAuthentication.AccountSecurity)]
 @attribute [StepUpDestination("external")]
 
 @using Microsoft.AspNetCore.Authentication

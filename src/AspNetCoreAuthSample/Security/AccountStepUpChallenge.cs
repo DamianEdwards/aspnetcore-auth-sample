@@ -17,22 +17,15 @@ internal static class AccountStepUpChallenge
         return UriHelper.BuildRelative(context.Request.PathBase, GetPath(purpose), query);
     }
 
-    // Sends the user through step-up and then back to a pending OpenID Connect request (see IsOidcReturnUrl).
-    internal static string BuildUrl(HttpContext context, StepUpPurpose purpose, string returnUrl) =>
-        UriHelper.BuildRelative(context.Request.PathBase, GetPath(purpose), QueryString.Create("returnUrl", returnUrl));
-
-    // Step-up only returns to the client authorization and device approval endpoints, never to arbitrary URLs.
-    internal static bool IsOidcReturnUrl(string? url) =>
-        url is not null && Uri.IsWellFormedUriString(url, UriKind.Relative) &&
-        (url.StartsWith("/connect/authorize?", StringComparison.Ordinal) ||
-            url.StartsWith(OidcAuthentication.VerificationPath + "?", StringComparison.Ordinal));
+    // Sends the user through step-up combined with approving a pending app sign-in (see OidcApprovals).
+    internal static string BuildUrl(HttpContext context, StepUpPurpose purpose, string approvalRequestId) =>
+        UriHelper.BuildRelative(context.Request.PathBase, GetPath(purpose),
+            QueryString.Create(OidcApprovals.RequestParameter, approvalRequestId));
 
     private static string GetPath(StepUpPurpose purpose) => "/Account/Manage/StepUp/" + purpose switch
     {
-        StepUpPurpose.MfaManagement => "mfa-management",
+        StepUpPurpose.AccountSecurity => "account-security",
         StepUpPurpose.PasswordChange => "password-change",
-        StepUpPurpose.RecentSignIns => "recent-sign-ins",
-        StepUpPurpose.Credentials => "credentials",
         _ => throw new InvalidOperationException("Unknown step-up purpose.")
     };
 }

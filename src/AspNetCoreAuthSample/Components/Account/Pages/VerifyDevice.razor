@@ -7,6 +7,8 @@
 
 @inject IOpenIddictApplicationManager Applications
 @inject AspNetCoreAuthSample.Security.StepUpGrants Grants
+@inject AspNetCoreAuthSample.Security.OidcApprovals Approvals
+@inject Microsoft.AspNetCore.Identity.UserManager<AspNetCoreAuthSample.Data.ApplicationUser> UserManager
 @inject IdentityRedirectManager RedirectManager
 
 <PageTitle>Approve device sign-in</PageTitle>
@@ -72,16 +74,17 @@ else
         if (result.Principal?.GetClaim(OpenIddictConstants.Claims.ClientId) is { Length: > 0 } clientId &&
             await Applications.FindByClientIdAsync(clientId) is { } application)
         {
-            // A device that asked for step-up (acr_values) needs a fresh verification before the user can approve.
-            if (AspNetCoreAuthSample.Security.OidcStepUp.GetRequestedPurpose(result.Principal) is { } purpose &&
-                await Grants.GetVerificationTimeAsync(HttpContext, purpose) is null)
-            {
-                RedirectManager.RedirectTo(AspNetCoreAuthSample.Security.AccountStepUpChallenge.BuildUrl(HttpContext,
-                    purpose, $"{AspNetCoreAuthSample.Security.OidcAuthentication.VerificationPath}?user_code={Uri.EscapeDataString(UserCode ?? "")}"));
-                return;
-            }
-            stepUp = AspNetCoreAuthSample.Security.OidcStepUp.GetRequestedPurpose(result.Principal);
             clientName = await Applications.GetLocalizedDisplayNameAsync(application) ?? clientId;
+            stepUp = AspNetCoreAuthSample.Security.OidcStepUp.GetRequestedPurpose(result.Principal);
+
+            // A device that asked for step-up (acr_values) needs a fresh verification, so the user verifies and
+            // approves on one page instead of this one.
+            if (stepUp is { } purpose && await Grants.GetVerificationTimeAsync(HttpContext, purpose) is null &&
+                UserManager.GetUserId(HttpContext.User) is { } userId)
+            {
+                RedirectManager.RedirectTo(await AspNetCoreAuthSample.Security.OidcAuthentication.BeginDeviceApprovalAsync(
+                    HttpContext, Approvals, userId, new(clientName, purpose, UserCode ?? "")));
+            }
         }
     }
 }

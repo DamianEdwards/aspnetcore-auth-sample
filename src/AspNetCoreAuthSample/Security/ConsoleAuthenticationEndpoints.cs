@@ -41,14 +41,24 @@ internal static class ConsoleAuthenticationEndpoints
         });
         identity.MapIdentityApi<ApplicationUser>();
 
+        // Requires only a signed-in user, like the web app's /auth page: any access token works, with no step-up.
+        var api = app.MapGroup("/api")
+            .WithMetadata(new SkipStatusCodePagesAttribute())
+            .RequireAuthorization(TokenPolicy);
+        api.AddEndpointFilter(NoStore);
+        api.MapGet("/hello", async (ClaimsPrincipal principal, UserManager<ApplicationUser> users) =>
+            await FindUserAsync(principal, users) is { } user
+                ? TypedResults.Ok(new Hello((await users.GetUserNameAsync(user))!))
+                : Forbid());
+
         var auth = app.MapGroup("/api/auth")
             .WithMetadata(new SkipStatusCodePagesAttribute())
             .RequireAuthorization(TokenPolicy);
         auth.AddEndpointFilter(NoStore);
 
         auth.MapGet("/status", () => TypedResults.NoContent());
-        // Matches the web page's single-factor step-up; see OidcStepUp.
-        auth.MapGet("/login-history", GetLoginHistory).RequireStepUp(StepUpPurpose.RecentSignIns);
+        // Matches the web page's account security step-up; see OidcStepUp.
+        auth.MapGet("/login-history", GetLoginHistory).RequireStepUp(StepUpPurpose.AccountSecurity);
 
         // Freshness-based step-up, matching the web pages: a verification authorizes any number of calls for five
         // minutes, and using it doesn't extend it.
@@ -56,9 +66,9 @@ internal static class ConsoleAuthenticationEndpoints
             .WithMetadata(new SkipStatusCodePagesAttribute())
             .RequireAuthorization(TokenPolicy);
         account.AddEndpointFilter(NoStore);
-        account.MapGet("/mfa", GetMfaStatus).RequireStepUp(StepUpPurpose.MfaManagement);
-        account.MapPost("/mfa/recovery-codes", ResetRecoveryCodes).RequireStepUp(StepUpPurpose.MfaManagement);
-        account.MapGet("/credentials", GetCredentials).RequireStepUp(StepUpPurpose.Credentials);
+        account.MapGet("/mfa", GetMfaStatus).RequireStepUp(StepUpPurpose.AccountSecurity);
+        account.MapPost("/mfa/recovery-codes", ResetRecoveryCodes).RequireStepUp(StepUpPurpose.AccountSecurity);
+        account.MapGet("/credentials", GetCredentials).RequireStepUp(StepUpPurpose.AccountSecurity);
     }
 
     private static readonly AuthorizationPolicy TokenPolicy = new AuthorizationPolicyBuilder(
@@ -132,6 +142,8 @@ internal static class ConsoleAuthenticationEndpoints
 
     // Two-factor authentication is on only after an authenticator app is set up and verified. (The step-up page
     // creates an unverified setup key, so a stored key alone doesn't mean an app is set up.)
+    private sealed record Hello(string UserName);
+
     private sealed record MfaStatus(bool TwoFactorEnabled, int RecoveryCodesLeft);
 
     private sealed record RecoveryCodes(string[] Codes);

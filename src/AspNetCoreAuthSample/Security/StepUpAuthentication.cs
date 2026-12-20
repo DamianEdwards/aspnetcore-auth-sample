@@ -9,10 +9,8 @@ namespace AspNetCoreAuthSample.Security;
 
 internal static class StepUpAuthentication
 {
-    internal const string MfaManagement = "FreshMfaManagement";
+    internal const string AccountSecurity = "FreshAccountSecurity";
     internal const string PasswordChange = "OperationBoundPasswordChange";
-    internal const string RecentSignIns = "FreshRecentSignIns";
-    internal const string Credentials = "FreshCredentialManagement";
     internal const string SessionIdKey = "step-up-session-id";
     internal static readonly object NewSessionId = new();
 
@@ -27,14 +25,10 @@ internal static class StepUpAuthentication
         services.AddScoped<IAuthorizationHandler, StepUpAuthorizationHandler>();
         services.AddSingleton<IAuthorizationMiddlewareResultHandler, StepUpAuthorizationResultHandler>();
         services.AddAuthorizationBuilder()
-            .AddPolicy(MfaManagement, policy => policy.RequireAuthenticatedUser()
-                .AddRequirements(new StepUpRequirement(StepUpPurpose.MfaManagement)))
+            .AddPolicy(AccountSecurity, policy => policy.RequireAuthenticatedUser()
+                .AddRequirements(new StepUpRequirement(StepUpPurpose.AccountSecurity)))
             .AddPolicy(PasswordChange, policy => policy.RequireAuthenticatedUser()
-                .AddRequirements(new StepUpRequirement(StepUpPurpose.PasswordChange)))
-            .AddPolicy(RecentSignIns, policy => policy.RequireAuthenticatedUser()
-                .AddRequirements(new StepUpRequirement(StepUpPurpose.RecentSignIns)))
-            .AddPolicy(Credentials, policy => policy.RequireAuthenticatedUser()
-                .AddRequirements(new StepUpRequirement(StepUpPurpose.Credentials)));
+                .AddRequirements(new StepUpRequirement(StepUpPurpose.PasswordChange)));
 
         services.ConfigureApplicationCookie(options =>
         {
@@ -54,10 +48,10 @@ internal static class StepUpAuthentication
 
 internal enum StepUpPurpose
 {
-    MfaManagement,
+    // Freshness-based: sign-in activity, two-factor settings, and sign-in credentials for five minutes.
+    AccountSecurity,
+    // Operation-bound: one password change.
     PasswordChange,
-    RecentSignIns,
-    Credentials,
     AuthenticatorRecovery
 }
 
@@ -84,6 +78,13 @@ internal sealed class StepUpGrants(
         context.Items[StepUpAuthentication.NewSessionId] is string sessionId
             ? IssueAsync(sessionId, verifiedUser, StepUpPurpose.AuthenticatorRecovery)
             : throw new InvalidOperationException("Recovery sign-in did not create a new session.");
+
+    // A user-verified passkey sign-in is itself a fresh verification, so the new session gets the account security
+    // grant without verifying again (see AuditingSignInManager).
+    internal Task IssueFreshSignInAsync(HttpContext context, ApplicationUser verifiedUser) =>
+        context.Items[StepUpAuthentication.NewSessionId] is string sessionId
+            ? IssueAsync(sessionId, verifiedUser, StepUpPurpose.AccountSecurity)
+            : throw new InvalidOperationException("Sign-in did not create a new session.");
 
     private async Task<Guid?> IssueAsync(string sessionId, ApplicationUser verifiedUser, StepUpPurpose purpose)
     {
@@ -183,10 +184,10 @@ internal sealed class StepUpAuthorizationHandler(StepUpGrants grants)
         }
 
         resource.Response.Headers.CacheControl = "no-store";
-        // WebAuthn validates the Origin on the credential form POST. With
-        // no-referrer, Chromium sends Origin: null for that navigation.
-        resource.Response.Headers["Referrer-Policy"] =
-            requirement.Purpose == StepUpPurpose.Credentials ? "same-origin" : "no-referrer";
+        // Don't leak these URLs (which can carry operation IDs) to other sites. Use same-origin rather than
+        // no-referrer: with no-referrer, Chromium sends Origin: null on form POSTs, which fails the WebAuthn origin
+        // check. Blazor enhanced navigation keeps the first page's policy, so every protected page must use it.
+        resource.Response.Headers["Referrer-Policy"] = "same-origin";
         if (context.User.Identity?.IsAuthenticated == true &&
             await grants.IsAuthorizedAsync(resource, requirement.Purpose))
         {

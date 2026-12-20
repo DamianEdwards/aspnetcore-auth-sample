@@ -32,8 +32,8 @@ public sealed class StepUpTests
         using var app = new SampleApp();
         using var browser = await SignInAsync(app);
         using var gated = await browser.GetAsync(Manage + "EnableAuthenticator");
-        Assert.Equal(Manage + "StepUp/mfa-management", Redirect(gated));
-        using var verification = await VerifyAsync(browser, "mfa-management");
+        Assert.Equal(Manage + "StepUp/account-security", Redirect(gated));
+        using var verification = await VerifyAsync(browser, "account-security");
         Assert.Equal(Manage + "TwoFactorAuthentication", Redirect(verification));
 
         using var setup = await browser.GetAsync(Manage + "EnableAuthenticator");
@@ -48,110 +48,87 @@ public sealed class StepUpTests
     }
 
     [Fact]
-    public async Task CredentialGrantIsScopedAndExpires()
+    public async Task AccountSecurityGrantCoversAccountPagesButNotPasswordChangesAndExpires()
     {
         using var app = new SampleApp();
         using var browser = await SignInAsync(app);
         foreach (var (page, query) in new[]
         {
-            ("Passkeys", ""),
-            ("RenamePasskey/example", ""),
+            ("TwoFactorAuthentication", ""),
+            ("GenerateRecoveryCodes", ""),
+            ("RecentSignIns", "?destination=recent-sign-ins"),
+            ("Passkeys", "?destination=passkeys"),
+            ("RenamePasskey/example", "?destination=passkeys"),
             ("Email", "?destination=email"),
             ("ExternalLogins", "?destination=external"),
             ("SetPassword", "?destination=set-password")
         })
         {
             using var response = await browser.GetAsync(Manage + page);
-            Assert.Equal(Manage + "StepUp/credentials" + query, Redirect(response));
+            Assert.Equal(Manage + "StepUp/account-security" + query, Redirect(response));
         }
 
         using var creation = await PostAsync(browser, "/Account/PasskeyCreationOptions");
         Assert.Equal(HttpStatusCode.Forbidden, creation.StatusCode);
 
-        using var activity = await VerifyAsync(browser, "recent-sign-ins");
-        Assert.Equal(Manage + "RecentSignIns", Redirect(activity));
-        using var unverified = await browser.GetAsync(Manage + "Passkeys");
-        Assert.Equal(Manage + "StepUp/credentials", Redirect(unverified));
-        using var verification = await VerifyAsync(browser, "credentials?destination=email");
+        // One verification opens every account security page, and returns to the one that asked for it.
+        using var verification = await VerifyAsync(browser, "account-security?destination=email");
         Assert.Equal(Manage + "Email", Redirect(verification));
-        using var email = await browser.GetAsync(Manage + "Email");
-        Assert.Equal(HttpStatusCode.OK, email.StatusCode);
-        using var mfa = await browser.GetAsync(Manage + "TwoFactorAuthentication");
-        Assert.Equal(Manage + "StepUp/mfa-management", Redirect(mfa));
+        foreach (var page in new[] { "Email", "Passkeys", "RecentSignIns", "TwoFactorAuthentication" })
+        {
+            using var allowed = await browser.GetAsync(Manage + page);
+            Assert.Equal(HttpStatusCode.OK, allowed.StatusCode);
+        }
         using var password = await browser.GetAsync(Manage + "ChangePassword");
         Assert.Equal(Manage + "StepUp/password-change", Redirect(password));
 
         app.Clock.Advance(TimeSpan.FromMinutes(5));
         using var expired = await browser.GetAsync(Manage + "Email");
-        Assert.StartsWith(Manage + "StepUp/credentials", Redirect(expired));
+        Assert.StartsWith(Manage + "StepUp/account-security", Redirect(expired));
     }
 
     [Fact]
-    public async Task FreshUserVerifiedPasskeyAloneOpensCredentialManagement()
+    public async Task FreshUserVerifiedPasskeyAloneAuthorizesAccountSecurityAndPasswordChanges()
     {
         using var app = new SampleApp();
         using var browser = await SignInAsync(app);
-        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
-        var point = key.ExportParameters(false).Q;
-        byte[] credentialId = RandomNumberGenerator.GetBytes(32);
-        // COSE EC2/ES256/P-256 public key.
-        byte[] publicKey = [0xa5, 1, 2, 3, 0x26, 0x20, 1, 0x21, 0x58, 0x20, .. point.X!,
-            0x22, 0x58, 0x20, .. point.Y!];
-        await using (var scope = app.Services.CreateAsyncScope())
+        using var passkey = await TestPasskey.AddAsync(app);
+
+        async Task<(string ChallengeId, string Assertion)> AssertPasskeyAsync(byte signCount)
         {
-            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
-            var user = (await users.FindByEmailAsync(Email))!;
-            var stored = await users.AddOrUpdatePasskeyAsync(user,
-                new UserPasskeyInfo(credentialId, publicKey, DateTimeOffset.UtcNow, 0, null, true, false, false, [], []));
-            Assert.True(stored.Succeeded);
+            using var response = await PostAsync(browser, Manage + "CredentialPasskeyOptions");
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            var options = document.RootElement.GetProperty("options");
+            Assert.Equal("required", options.GetProperty("userVerification").GetString());
+            return (document.RootElement.GetProperty("id").GetString()!,
+                passkey.CreateAssertion(options.GetProperty("challenge").GetString()!, signCount));
         }
-
-        using var response = await PostAsync(browser, Manage + "CredentialPasskeyOptions");
-        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
-        var options = document.RootElement.GetProperty("options");
-        Assert.Equal("required", options.GetProperty("userVerification").GetString());
-        var clientData = JsonSerializer.SerializeToUtf8Bytes(new
-        {
-            type = "webauthn.get",
-            challenge = options.GetProperty("challenge").GetString(),
-            origin = "https://localhost"
-        });
-        // User present, user verified, and a signature count of 1.
-        byte[] authData = [.. SHA256.HashData(Encoding.UTF8.GetBytes("localhost")), 5, 0, 0, 0, 1];
-        var signature = key.SignData([.. authData, .. SHA256.HashData(clientData)], HashAlgorithmName.SHA256,
-            DSASignatureFormat.Rfc3279DerSequence);
-        var encodedId = WebEncoders.Base64UrlEncode(credentialId);
-        var assertion = JsonSerializer.Serialize(new
-        {
-            id = encodedId, rawId = encodedId, type = "public-key", clientExtensionResults = new { },
-            response = new
-            {
-                clientDataJSON = WebEncoders.Base64UrlEncode(clientData),
-                authenticatorData = WebEncoders.Base64UrlEncode(authData),
-                signature = WebEncoders.Base64UrlEncode(signature)
-            }
-        });
-        var challengeId = document.RootElement.GetProperty("id").GetString()!;
-        async Task<HttpResponseMessage> VerifyPasskeyAsync(string purpose) =>
+        async Task<HttpResponseMessage> VerifyPasskeyAsync(string purpose, (string ChallengeId, string Assertion) passkey) =>
             await PostAsync(browser, Manage + "StepUp/" + purpose, ("_handler", "step-up"),
-                ("Input.Passkey.ChallengeId", challengeId), ("Input.Passkey.CredentialJson", assertion));
-        using var result = await VerifyPasskeyAsync("credentials");
+                ("Input.Passkey.ChallengeId", passkey.ChallengeId), ("Input.Passkey.CredentialJson", passkey.Assertion));
+
+        var first = await AssertPasskeyAsync(1);
+        using var result = await VerifyPasskeyAsync("account-security?destination=passkeys", first);
         Assert.Equal(Manage + "Passkeys", Redirect(result));
-        using var protectedPage = await browser.GetAsync(Manage + "Passkeys");
-        Assert.Equal(HttpStatusCode.OK, protectedPage.StatusCode);
-        using var mfa = await browser.GetAsync(Manage + "TwoFactorAuthentication");
-        Assert.Equal(Manage + "StepUp/mfa-management", Redirect(mfa));
-        using var replay = await VerifyPasskeyAsync("credentials");
+        foreach (var page in new[] { "Passkeys", "TwoFactorAuthentication", "RecentSignIns" })
+        {
+            using var protectedPage = await browser.GetAsync(Manage + page);
+            Assert.Equal(HttpStatusCode.OK, protectedPage.StatusCode);
+        }
+        using var replay = await VerifyPasskeyAsync("account-security", first);
         Assert.Contains("passkey could not be verified", await replay.Content.ReadAsStringAsync());
+
+        using var passwordChange = await VerifyPasskeyAsync("password-change", await AssertPasskeyAsync(2));
+        Assert.StartsWith(Manage + "ChangePassword?operation=", Redirect(passwordChange));
     }
 
     [Fact]
-    public async Task CredentialGrantStopsWorkingAfterSecurityStampChanges()
+    public async Task AccountSecurityGrantStopsWorkingAfterSecurityStampChanges()
     {
         using var app = new SampleApp();
         using var browser = await SignInAsync(app);
-        using var verification = await VerifyAsync(browser, "credentials");
+        using var verification = await VerifyAsync(browser, "account-security?destination=passkeys");
         Assert.Equal(Manage + "Passkeys", Redirect(verification));
         using var allowed = await browser.GetAsync(Manage + "Passkeys");
         Assert.Equal(HttpStatusCode.OK, allowed.StatusCode);
@@ -160,7 +137,7 @@ public sealed class StepUpTests
         var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
         Assert.True((await users.UpdateSecurityStampAsync((await users.FindByEmailAsync(Email))!)).Succeeded);
         using var denied = await browser.GetAsync(Manage + "Passkeys");
-        Assert.Equal(Manage + "StepUp/credentials", Redirect(denied));
+        Assert.Equal(Manage + "StepUp/account-security?destination=passkeys", Redirect(denied));
     }
 
     [Fact]
@@ -218,7 +195,7 @@ public sealed class StepUpTests
     }
 
     [Fact]
-    public async Task BrowserEnrollsPasskeyAndUsesItForCredentialStepUp()
+    public async Task BrowserEnrollsPasskeyAndUsesItForAccountSecurityStepUp()
     {
         using var app = new SampleApp();
         app.UseKestrel(0);
@@ -250,11 +227,12 @@ public sealed class StepUpTests
         await page.GetByLabel("Password", new() { Exact = true }).FillAsync(Password);
         await page.GetByRole(AriaRole.Button, new() { Name = "Log in", Exact = true }).ClickAsync();
         await Assertions.Expect(page).ToHaveURLAsync(origin.AbsoluteUri);
+        app.Clock.Advance(TimeSpan.FromMinutes(5));
 
         async Task OpenPasskeysAsync() => await page.GotoAsync(new Uri(origin, Manage + "Passkeys").AbsoluteUri);
 
         await OpenPasskeysAsync();
-        await Assertions.Expect(page).ToHaveURLAsync(new Uri(origin, Manage + "StepUp/credentials").AbsoluteUri);
+        await Assertions.Expect(page).ToHaveURLAsync(new Uri(origin, Manage + "StepUp/account-security?destination=passkeys").AbsoluteUri);
         await page.GetByLabel("Current password").FillAsync(Password);
         await page.GetByRole(AriaRole.Button, new() { Name = "Verify", Exact = true }).ClickAsync();
         await Assertions.Expect(page).ToHaveURLAsync(new Uri(origin, Manage + "Passkeys").AbsoluteUri);
@@ -269,7 +247,7 @@ public sealed class StepUpTests
 
         app.Clock.Advance(TimeSpan.FromMinutes(5));
         await OpenPasskeysAsync();
-        await Assertions.Expect(page).ToHaveURLAsync(new Uri(origin, Manage + "StepUp/credentials").AbsoluteUri);
+        await Assertions.Expect(page).ToHaveURLAsync(new Uri(origin, Manage + "StepUp/account-security?destination=passkeys").AbsoluteUri);
         await page.WaitForFunctionAsync("() => customElements.get('passkey-submit') !== undefined");
         await page.GetByRole(AriaRole.Button, new() { Name = "Verify with a passkey" }).ClickAsync();
         await Assertions.Expect(page).ToHaveURLAsync(new Uri(origin, Manage + "Passkeys").AbsoluteUri);
@@ -292,9 +270,9 @@ public sealed class StepUpTests
         var html = await replace.Content.ReadAsStringAsync();
         Assert.Contains("new-authenticator-code", html);
         using var email = await browser.GetAsync(Manage + "Email");
-        Assert.StartsWith(Manage + "StepUp/credentials", Redirect(email));
+        Assert.StartsWith(Manage + "StepUp/account-security", Redirect(email));
         using var disable = await browser.GetAsync(Manage + "Disable2fa");
-        Assert.Equal(Manage + "StepUp/mfa-management", Redirect(disable));
+        Assert.Equal(Manage + "StepUp/account-security", Redirect(disable));
 
         var key = Regex.Match(html, @"<kbd>([A-Z2-7]+)</kbd>", RegexOptions.IgnoreCase).Groups[1].Value;
         var token = Regex.Match(html, "name=\"Input.SetupToken\" value=\"([^\"]+)\"").Groups[1].Value;
@@ -311,41 +289,23 @@ public sealed class StepUpTests
         using var denied = await browser.GetAsync(Manage + "ReplaceAuthenticator");
         Assert.Equal(HttpStatusCode.Forbidden, denied.StatusCode);
 
-        using var activityPrompt = await browser.GetAsync(Manage + "StepUp/recent-sign-ins");
-        var activityHtml = await activityPrompt.Content.ReadAsStringAsync();
-        Assert.Contains("id=\"step-up-code\"", activityHtml);
-        Assert.DoesNotContain("id=\"step-up-password\"", activityHtml);
-        var passwordLink = GetRenderedLink(browser, activityHtml, "Use password instead");
-        Assert.Equal(Manage + "StepUp/recent-sign-ins?method=password", passwordLink.PathAndQuery);
-
-        using var invalidCode = await PostAsync(browser, Manage + "StepUp/recent-sign-ins",
-            ("_handler", "step-up"), ("Input.Code", "invalid"), ("Input.Password", Password));
-        Assert.Equal(HttpStatusCode.OK, invalidCode.StatusCode);
-        Assert.Contains("The authenticator code is incorrect.", await invalidCode.Content.ReadAsStringAsync());
-
-        using var passwordPrompt = await browser.GetAsync(passwordLink);
-        var passwordHtml = await passwordPrompt.Content.ReadAsStringAsync();
-        Assert.Contains("id=\"step-up-password\"", passwordHtml);
-        Assert.DoesNotContain("id=\"step-up-code\"", passwordHtml);
-        var authenticatorLink = GetRenderedLink(browser, passwordHtml, "Use authenticator code instead");
-        Assert.Equal(Manage + "StepUp/recent-sign-ins?method=authenticator", authenticatorLink.PathAndQuery);
-        using var authenticatorPrompt = await browser.GetAsync(authenticatorLink);
-        Assert.Contains("id=\"step-up-code\"", await authenticatorPrompt.Content.ReadAsStringAsync());
-        using var passwordVerification = await VerifyAsync(browser, "recent-sign-ins?method=password");
-        Assert.Equal(Manage + "RecentSignIns", Redirect(passwordVerification));
-
-        foreach (var purpose in new[] { "mfa-management", "password-change", "credentials" })
+        // With MFA on, password-based step-up needs the password and an authenticator code; neither alone works.
+        using var prompt = await browser.GetAsync(Manage + "StepUp/account-security?destination=recent-sign-ins");
+        var promptHtml = await prompt.Content.ReadAsStringAsync();
+        Assert.Contains("id=\"step-up-password\"", promptHtml);
+        Assert.Contains("id=\"step-up-code\"", promptHtml);
+        Assert.DoesNotContain("instead", promptHtml);
+        foreach (var purpose in new[] { "account-security", "password-change" })
         {
-            using var response = await VerifyAsync(browser, purpose + "?method=password");
-            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
-            var prompt = await response.Content.ReadAsStringAsync();
-            Assert.Contains("id=\"step-up-password\"", prompt);
-            Assert.Contains("id=\"step-up-code\"", prompt);
-            Assert.DoesNotContain("Use password instead", prompt);
+            using var passwordOnly = await VerifyAsync(browser, purpose);
+            Assert.Contains("The password or authenticator code is incorrect.", await passwordOnly.Content.ReadAsStringAsync());
+            using var codeOnly = await PostAsync(browser, Manage + "StepUp/" + purpose,
+                ("_handler", "step-up"), ("Input.Code", SampleApp.GetAuthenticatorCode(key)));
+            Assert.Contains("The password or authenticator code is incorrect.", await codeOnly.Content.ReadAsStringAsync());
         }
 
-        using var activity = await PostAsync(browser, Manage + "StepUp/recent-sign-ins",
-            ("_handler", "step-up"), ("Input.Code", SampleApp.GetAuthenticatorCode(key)));
+        using var activity = await PostAsync(browser, Manage + "StepUp/account-security?destination=recent-sign-ins",
+            ("_handler", "step-up"), ("Input.Password", Password), ("Input.Code", SampleApp.GetAuthenticatorCode(key)));
         Assert.Equal(Manage + "RecentSignIns", Redirect(activity));
 
         await using var scope = app.Services.CreateAsyncScope();
@@ -377,7 +337,7 @@ public sealed class StepUpTests
         using var app = new SampleApp();
         using var browser = await SignInAsync(app);
         using var client = app.CreateBrowser();
-        foreach (var path in new[] { status, history })
+        foreach (var path in new[] { status, history, "/api/hello" })
         {
             using var anonymous = await client.GetAsync(path);
             Assert.Equal(HttpStatusCode.Unauthorized, anonymous.StatusCode);
@@ -407,9 +367,12 @@ public sealed class StepUpTests
         using var otherHistory = await client.GetAsync(history);
         Assert.Equal(HttpStatusCode.Unauthorized, otherHistory.StatusCode);
 
-        // Identity API bearer tokens can't carry a step-up, so they can't read sign-in history.
+        // Identity API bearer tokens can't carry a step-up, so they can't read sign-in history, but they can call APIs
+        // that only require a signed-in user.
         var token = await LoginAsync(Email);
         await AssertStepUpRequiredAsync(client, token.AccessToken);
+        Assert.Equal(Email, (await SendApiAsync(client, token.AccessToken, HttpMethod.Get, "/api/hello"))
+            .GetProperty("userName").GetString());
         using var status200 = await client.GetAsync(status);
         Assert.True(status200.Headers.CacheControl?.NoStore);
 
@@ -424,7 +387,7 @@ public sealed class StepUpTests
         Assert.Equal(HttpStatusCode.NoContent, active.StatusCode);
 
         using var gated = await browser.GetAsync(Manage + "RecentSignIns");
-        Assert.Equal(Manage + "StepUp/recent-sign-ins", Redirect(gated));
+        Assert.Equal(Manage + "StepUp/account-security?destination=recent-sign-ins", Redirect(gated));
     }
 
     [Fact]
@@ -466,7 +429,8 @@ public sealed class StepUpTests
         }
 
         // Step-up verification isn't a sign-in, so viewing the page doesn't add an entry.
-        using var verified = await VerifyAsync(browser, "recent-sign-ins?method=password");
+        using var verified = await PostAsync(browser, Manage + "StepUp/account-security?destination=recent-sign-ins",
+            ("_handler", "step-up"), ("Input.Password", Password), ("Input.Code", code));
         Assert.Equal(Manage + "RecentSignIns", Redirect(verified));
         using var page = await browser.GetAsync(Manage + "RecentSignIns");
         var html = await page.Content.ReadAsStringAsync();
@@ -619,6 +583,7 @@ public sealed class StepUpTests
         const string redirectUri = "http://127.0.0.1:43123/callback";
         using var app = new SampleApp();
         await app.SeedUserAsync();
+        using var passkey = await TestPasskey.AddAsync(app);
         using var browser = app.CreateBrowser();
         using var client = CreateApiClient(app);
         var verifier = Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
@@ -769,30 +734,38 @@ public sealed class StepUpTests
             new { Email = "other@example.test", Password });
         otherLogin.EnsureSuccessStatusCode();
 
-        // Browser flow: acr_values sends the user through the web step-up page and back to the authorization request.
+        // Browser flow: acr_values sends the user to the web step-up page, which also approves the sign-in.
         var verifier = Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
         var parameters = new Dictionary<string, string>
         {
             ["client_id"] = ClientId, ["response_type"] = "code", ["redirect_uri"] = redirectUri,
             ["scope"] = "openid offline_access", ["state"] = "sample-state", ["code_challenge_method"] = "S256",
             ["code_challenge"] = Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(verifier))),
-            ["acr_values"] = RecentSignInsAcr, ["max_age"] = "300"
+            ["acr_values"] = AccountSecurityAcr, ["max_age"] = "300"
         };
         using var authorize = await browser.GetAsync(QueryHelpers.AddQueryString("/connect/authorize",
             parameters.Select(pair => KeyValuePair.Create(pair.Key, (string?)pair.Value))));
         var stepUp = Redirect(authorize);
-        Assert.StartsWith(Manage + "StepUp/recent-sign-ins?returnUrl=", stepUp);
+        Assert.StartsWith(Manage + "StepUp/account-security?request=", stepUp);
+        using var stepUpPage = await browser.GetAsync(stepUp);
+        var stepUpHtml = await stepUpPage.Content.ReadAsStringAsync();
+        Assert.Contains("Verify and approve sign-in", stepUpHtml);
+        Assert.Contains("ASP.NET Core auth sample CLI", stepUpHtml);
+        Assert.Contains("view your recent sign-in activity", stepUpHtml);
+        Assert.Equal("DENY", stepUpPage.Headers.GetValues("X-Frame-Options").Single());
         using var verified = await VerifyAsync(browser, stepUp[(Manage + "StepUp/").Length..]);
         var resumed = Redirect(verified);
         Assert.StartsWith("/connect/authorize?", resumed);
-        using var consent = await browser.GetAsync(resumed);
-        var consentPage = Redirect(consent);
-        Assert.StartsWith("/connect/consent?", consentPage);
-        using var consentHtml = await browser.GetAsync(consentPage);
-        Assert.Contains("view your recent sign-in activity", await consentHtml.Content.ReadAsStringAsync());
-        using var approved = await PostAsync(browser, "/connect/authorize",
-            [.. parameters.Select(pair => (pair.Key, pair.Value)), ("decision", "approve")]);
+        // No separate approval page: the authorization request completes with a code.
+        using var approved = await browser.GetAsync(resumed);
+        Assert.Equal(HttpStatusCode.Redirect, approved.StatusCode);
+        Assert.Equal(redirectUri, approved.Headers.Location!.GetLeftPart(UriPartial.Path));
         var code = QueryHelpers.ParseQuery(approved.Headers.Location!.Query)["code"].ToString();
+        // The approval is single-use; a replay gets the normal approval page.
+        using var replayed = await browser.GetAsync(resumed);
+        var consentPage = Redirect(replayed);
+        Assert.StartsWith("/connect/consent?", consentPage);
+        Assert.DoesNotContain("approval=", consentPage);
         var browserTokens = await OidcAsync(client, "/connect/token", HttpStatusCode.OK,
             ("grant_type", "authorization_code"), ("code", code), ("redirect_uri", redirectUri),
             ("client_id", ClientId), ("code_verifier", verifier));
@@ -801,27 +774,29 @@ public sealed class StepUpTests
         Assert.DoesNotContain(await GetHistoryAsync(client, browserToken),
             entry => entry.GetProperty("client").GetString() == "Identity API (bearer token)");
 
-        // Refreshing doesn't extend a step-up.
+        // Refreshing doesn't extend a step-up, but the token still works for APIs that need only a signed-in user.
         var refreshed = await OidcAsync(client, "/connect/token", HttpStatusCode.OK, ("grant_type", "refresh_token"),
             ("refresh_token", browserTokens.GetProperty("refresh_token").GetString()!), ("client_id", ClientId));
         await AssertStepUpRequiredAsync(client, refreshed.GetProperty("access_token").GetString()!);
+        Assert.Equal(Email, (await SendApiAsync(client, refreshed.GetProperty("access_token").GetString()!,
+            HttpMethod.Get, "/api/hello")).GetProperty("userName").GetString());
 
         // Device flow: once the verification expires, approval requires stepping up again.
         app.Clock.Advance(TimeSpan.FromMinutes(5));
         await AssertStepUpRequiredAsync(client, browserToken);
         var device = await OidcAsync(client, "/connect/device", HttpStatusCode.OK, ("client_id", ClientId),
-            ("scope", "openid offline_access"), ("acr_values", RecentSignInsAcr), ("max_age", "300"));
+            ("scope", "openid offline_access"), ("acr_values", AccountSecurityAcr), ("max_age", "300"));
         var userCode = device.GetProperty("user_code").GetString()!;
         var verification = "/connect/verify?user_code=" + Uri.EscapeDataString(userCode);
         using var page = await browser.GetAsync(verification);
         stepUp = Redirect(page);
-        Assert.StartsWith(Manage + "StepUp/recent-sign-ins?returnUrl=", stepUp);
+        Assert.StartsWith(Manage + "StepUp/account-security?request=", stepUp);
+        using var deviceStepUpPage = await browser.GetAsync(stepUp);
+        Assert.Contains(userCode, await deviceStepUpPage.Content.ReadAsStringAsync());
         using var deviceVerified = await VerifyAsync(browser, stepUp[(Manage + "StepUp/").Length..]);
-        Assert.Equal(verification, Redirect(deviceVerified));
-        using var approval = await browser.GetAsync(verification);
-        Assert.Contains("ASP.NET Core auth sample CLI", await approval.Content.ReadAsStringAsync());
-        using var deviceApproved = await PostAsync(browser, "/connect/verify/decision", ("user_code", userCode),
-            ("decision", "approve"));
+        var deviceResumed = Redirect(deviceVerified);
+        Assert.StartsWith("/connect/verify/decision?user_code=", deviceResumed);
+        using var deviceApproved = await browser.GetAsync(deviceResumed);
         Assert.Equal("/connect/verify?status=approved", Redirect(deviceApproved));
         var deviceTokens = await OidcAsync(client, "/connect/token", HttpStatusCode.OK,
             ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
@@ -849,6 +824,7 @@ public sealed class StepUpTests
         using var signedIn = await PostAsync(browser, Redirect(passwordStep), ("_handler", "login-with-2fa"),
             ("Input.TwoFactorCode", SampleApp.GetAuthenticatorCode(factors.AuthenticatorKey)));
         Assert.Equal("/", Redirect(signedIn));
+        app.Clock.Advance(TimeSpan.FromMinutes(5));
 
         async Task<string> StepUpWithDeviceAsync(string acr, string segment, string expectedAccess,
             params (string Name, string Value)[] factorFields)
@@ -859,13 +835,11 @@ public sealed class StepUpTests
             var verification = "/connect/verify?user_code=" + Uri.EscapeDataString(userCode);
             using var page = await browser.GetAsync(verification);
             var stepUp = Redirect(page);
-            Assert.StartsWith($"{Manage}StepUp/{segment}?returnUrl=", stepUp);
+            Assert.StartsWith($"{Manage}StepUp/{segment}?request=", stepUp);
+            using var stepUpPage = await browser.GetAsync(stepUp);
+            Assert.Contains(expectedAccess, await stepUpPage.Content.ReadAsStringAsync());
             using var verified = await PostAsync(browser, stepUp, [("_handler", "step-up"), .. factorFields]);
-            Assert.Equal(verification, Redirect(verified));
-            using var approval = await browser.GetAsync(verification);
-            Assert.Contains(expectedAccess, await approval.Content.ReadAsStringAsync());
-            using var approved = await PostAsync(browser, "/connect/verify/decision", ("user_code", userCode),
-                ("decision", "approve"));
+            using var approved = await browser.GetAsync(Redirect(verified));
             Assert.Equal("/connect/verify?status=approved", Redirect(approved));
             return (await OidcAsync(client, "/connect/token", HttpStatusCode.OK,
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
@@ -873,37 +847,217 @@ public sealed class StepUpTests
                 .GetProperty("access_token").GetString()!;
         }
 
-        // MFA management needs the password and, with MFA on, an authenticator code, as on the web page.
-        var mfaToken = await StepUpWithDeviceAsync(MfaManagementAcr, "mfa-management", "generate new recovery codes",
+        // One verification (the password plus, with MFA on, an authenticator code, as on the web page) covers every
+        // account security endpoint.
+        var token = await StepUpWithDeviceAsync(AccountSecurityAcr, "account-security", "generate new recovery codes",
             ("Input.Password", Password), ("Input.Code", SampleApp.GetAuthenticatorCode(factors.AuthenticatorKey)));
-        var status = await SendApiAsync(client, mfaToken, HttpMethod.Get, "/api/account/mfa");
+        var status = await SendApiAsync(client, token, HttpMethod.Get, "/api/account/mfa");
         Assert.True(status.GetProperty("twoFactorEnabled").GetBoolean());
         Assert.Equal(2, status.GetProperty("recoveryCodesLeft").GetInt32());
 
         // Freshness: the same verification authorizes further calls until it expires.
-        var codes = (await SendApiAsync(client, mfaToken, HttpMethod.Post, "/api/account/mfa/recovery-codes"))
+        var codes = (await SendApiAsync(client, token, HttpMethod.Post, "/api/account/mfa/recovery-codes"))
             .GetProperty("codes").EnumerateArray().Select(code => code.GetString()).ToArray();
         Assert.Equal(10, codes.Length);
         Assert.DoesNotContain(factors.RecoveryCodes[0], codes);
-        Assert.Equal(10, (await SendApiAsync(client, mfaToken, HttpMethod.Get, "/api/account/mfa"))
+        Assert.Equal(10, (await SendApiAsync(client, token, HttpMethod.Get, "/api/account/mfa"))
             .GetProperty("recoveryCodesLeft").GetInt32());
-
-        // Each verification satisfies only its own policy.
-        await AssertStepUpRequiredAsync(client, mfaToken, "/api/account/credentials", CredentialsAcr);
-        await AssertStepUpRequiredAsync(client, mfaToken);
-        var credentialsToken = await StepUpWithDeviceAsync(CredentialsAcr, "credentials", "view your sign-in credentials",
-            ("Input.Password", Password), ("Input.Code", SampleApp.GetAuthenticatorCode(factors.AuthenticatorKey)));
-        var credentials = await SendApiAsync(client, credentialsToken, HttpMethod.Get, "/api/account/credentials");
+        var credentials = await SendApiAsync(client, token, HttpMethod.Get, "/api/account/credentials");
         Assert.True(credentials.GetProperty("hasPassword").GetBoolean());
         Assert.Empty(credentials.GetProperty("passkeys").EnumerateArray());
         Assert.Empty(credentials.GetProperty("externalLogins").EnumerateArray());
-        await AssertStepUpRequiredAsync(client, credentialsToken, "/api/account/mfa", MfaManagementAcr);
-        await AssertStepUpRequiredAsync(client, credentialsToken, "/api/account/mfa/recovery-codes", MfaManagementAcr,
-            HttpMethod.Post);
+        Assert.NotEmpty(await GetHistoryAsync(client, token));
 
         app.Clock.Advance(TimeSpan.FromMinutes(5));
-        await AssertStepUpRequiredAsync(client, mfaToken, "/api/account/mfa", MfaManagementAcr);
-        await AssertStepUpRequiredAsync(client, credentialsToken, "/api/account/credentials", CredentialsAcr);
+        await AssertStepUpRequiredAsync(client, token, "/api/account/mfa");
+        await AssertStepUpRequiredAsync(client, token, "/api/account/credentials");
+        await AssertStepUpRequiredAsync(client, token);
+    }
+
+    [Fact]
+    public async Task CombinedStepUpApprovalsAreBoundToTheirSessionUserAndRequest()
+    {
+        const string redirectUri = "http://127.0.0.1:43123/callback";
+        using var app = new SampleApp();
+        using var browser = await SignInAsync(app);
+        using var client = CreateApiClient(app);
+        await using (var scope = app.Services.CreateAsyncScope())
+        {
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            Assert.True((await users.CreateAsync(new ApplicationUser
+            {
+                UserName = "other@example.test", Email = "other@example.test", EmailConfirmed = true
+            }, Password)).Succeeded);
+        }
+        using var otherUser = app.CreateBrowser();
+        using var otherUserLogin = await PostAsync(otherUser, "/Account/Login", ("_handler", "login"),
+            ("Input.Email", "other@example.test"), ("Input.Password", Password));
+        Assert.Equal("/", Redirect(otherUserLogin));
+        using var otherSession = app.CreateBrowser();
+        using var otherSessionLogin = await LoginAsync(otherSession);
+        Assert.Equal("/", Redirect(otherSessionLogin));
+        app.Clock.Advance(TimeSpan.FromMinutes(5));
+        const string invalidRequest = "This sign-in request is invalid or has expired";
+
+        static string AuthorizeUrl(string state) => QueryHelpers.AddQueryString("/connect/authorize",
+            new Dictionary<string, string?>
+            {
+                ["client_id"] = ClientId, ["response_type"] = "code", ["redirect_uri"] = redirectUri,
+                ["scope"] = "openid", ["state"] = state, ["code_challenge_method"] = "S256",
+                ["code_challenge"] = Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(state))),
+                ["acr_values"] = AccountSecurityAcr
+            });
+
+        // Only the session that started the sign-in can see or decide it, and only for the requested purpose.
+        using var authorize = await browser.GetAsync(AuthorizeUrl("first"));
+        var stepUp = Redirect(authorize);
+        foreach (var intruder in new[] { otherUser, otherSession })
+        {
+            using var intruderPage = await intruder.GetAsync(stepUp);
+            var intruderHtml = await intruderPage.Content.ReadAsStringAsync();
+            Assert.Contains(invalidRequest, intruderHtml);
+            Assert.DoesNotContain("ASP.NET Core auth sample CLI", intruderHtml);
+            using var intruderDeny = await PostAsync(intruder, stepUp, ("_handler", "deny-sign-in"));
+            Assert.NotEqual(HttpStatusCode.Redirect, intruderDeny.StatusCode);
+        }
+        using var wrongPurpose = await browser.GetAsync(stepUp.Replace("account-security", "password-change"));
+        Assert.Contains(invalidRequest, await wrongPurpose.Content.ReadAsStringAsync());
+
+        // Denying from the combined page denies the sign-in. A denial can't be decided again or replayed, and doesn't
+        // count as verification.
+        using var denied = await PostAsync(browser, stepUp, ("_handler", "deny-sign-in"));
+        var deniedResume = Redirect(denied);
+        using var deniedResult = await browser.GetAsync(deniedResume);
+        Assert.Equal("access_denied", QueryHelpers.ParseQuery(deniedResult.Headers.Location!.Query)["error"]);
+        using var decidedAgain = await browser.GetAsync(stepUp);
+        Assert.Contains(invalidRequest, await decidedAgain.Content.ReadAsStringAsync());
+        using var deniedReplay = await browser.GetAsync(deniedResume);
+        Assert.StartsWith(Manage + "StepUp/account-security?request=", Redirect(deniedReplay));
+
+        // Device flow: the decision endpoint acts on GET only with a decision from the combined page.
+        var device = await OidcAsync(client, "/connect/device", HttpStatusCode.OK, ("client_id", ClientId),
+            ("scope", "openid"), ("acr_values", AccountSecurityAcr));
+        var userCode = Uri.EscapeDataString(device.GetProperty("user_code").GetString()!);
+        using var unapproved = await browser.GetAsync("/connect/verify/decision?user_code=" + userCode);
+        Assert.Equal("/connect/verify?user_code=" + userCode, Redirect(unapproved));
+        using var devicePage = await browser.GetAsync("/connect/verify?user_code=" + userCode);
+        var deviceStepUp = Redirect(devicePage);
+        Assert.StartsWith(Manage + "StepUp/account-security?request=", deviceStepUp);
+        using var deviceDenied = await PostAsync(browser, deviceStepUp, ("_handler", "deny-sign-in"));
+        using var deviceDeniedResult = await browser.GetAsync(Redirect(deviceDenied));
+        Assert.Equal("/connect/verify?status=denied", Redirect(deviceDeniedResult));
+        Assert.Equal("access_denied", (await OidcAsync(client, "/connect/token", HttpStatusCode.BadRequest,
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("device_code", device.GetProperty("device_code").GetString()!), ("client_id", ClientId)))
+            .GetProperty("error").GetString());
+
+        // An approval completes only the request it was made for, in the session that made it.
+        using var second = await browser.GetAsync(AuthorizeUrl("second"));
+        using var verified = await VerifyAsync(browser, Redirect(second)[(Manage + "StepUp/").Length..]);
+        var resumed = Redirect(verified);
+        using var tampered = await browser.GetAsync(resumed.Replace("state=second", "state=tampered"));
+        Assert.StartsWith("/connect/consent?", Redirect(tampered));
+        using var fromOtherSession = await otherSession.GetAsync(resumed);
+        Assert.StartsWith(Manage + "StepUp/account-security?request=", Redirect(fromOtherSession));
+        using var approved = await browser.GetAsync(resumed);
+        Assert.Equal(redirectUri, approved.Headers.Location!.GetLeftPart(UriPartial.Path));
+        Assert.Equal("second", QueryHelpers.ParseQuery(approved.Headers.Location!.Query)["state"]);
+    }
+
+    [Fact]
+    public async Task PasskeySignInCountsAsAccountSecurityVerificationForFiveMinutes()
+    {
+        using var app = new SampleApp();
+        await app.SeedUserAsync();
+        using var passkey = await TestPasskey.AddAsync(app);
+        using var browser = app.CreateBrowser();
+        using var login = await PasskeySignInAsync(browser, passkey);
+        Assert.Equal("/", Redirect(login));
+
+        foreach (var page in new[] { "TwoFactorAuthentication", "EnableAuthenticator", "Passkeys", "RecentSignIns" })
+        {
+            using var allowed = await browser.GetAsync(Manage + page);
+            Assert.Equal(HttpStatusCode.OK, allowed.StatusCode);
+        }
+        using var password = await browser.GetAsync(Manage + "ChangePassword");
+        Assert.Equal(Manage + "StepUp/password-change", Redirect(password));
+
+        app.Clock.Advance(TimeSpan.FromMinutes(5));
+        using var expired = await browser.GetAsync(Manage + "Passkeys");
+        Assert.Equal(Manage + "StepUp/account-security?destination=passkeys", Redirect(expired));
+    }
+
+    [Fact]
+    public async Task PasswordSignInsDoNotCountAsAccountSecurityVerification()
+    {
+        using var app = new SampleApp();
+        await app.SeedUserAsync();
+        using var passwordOnly = app.CreateBrowser();
+        using var passwordLogin = await LoginAsync(passwordOnly);
+        Assert.Equal("/", Redirect(passwordLogin));
+        using var passwordGated = await passwordOnly.GetAsync(Manage + "Passkeys");
+        Assert.Equal(Manage + "StepUp/account-security?destination=passkeys", Redirect(passwordGated));
+
+        // A phishing proxy can relay an authenticator code as easily as a password, so MFA sign-ins don't count either.
+        using var mfaApp = new SampleApp();
+        var factors = (await mfaApp.SeedUserAsync(useMfa: true))!;
+        using var mfa = mfaApp.CreateBrowser();
+        using var passwordStep = await LoginAsync(mfa);
+        using var signedIn = await PostAsync(mfa, Redirect(passwordStep), ("_handler", "login-with-2fa"),
+            ("Input.TwoFactorCode", SampleApp.GetAuthenticatorCode(factors.AuthenticatorKey)));
+        Assert.Equal("/", Redirect(signedIn));
+        using var mfaGated = await mfa.GetAsync(Manage + "TwoFactorAuthentication");
+        Assert.Equal(Manage + "StepUp/account-security", Redirect(mfaGated));
+    }
+
+    [Fact]
+    public async Task VerifyingWithoutMfaKeepsTheGrantWhenAuthenticatorSetupCreatesTheKey()
+    {
+        using var app = new SampleApp();
+        using var browser = await SignInAsync(app);
+        using var verified = await VerifyAsync(browser, "account-security");
+        using var setup = await browser.GetAsync(Manage + "EnableAuthenticator");
+        Assert.Equal(HttpStatusCode.OK, setup.StatusCode);
+        // Creating the setup key mustn't change the security stamp, which would cancel the grant.
+        using var stillAllowed = await browser.GetAsync(Manage + "Passkeys");
+        Assert.Equal(HttpStatusCode.OK, stillAllowed.StatusCode);
+    }
+    [Fact]
+    public async Task ClientStepUpNeedsOnlyOneSignInWhenTheBrowserIsSignedOut()
+    {
+        const string redirectUri = "http://127.0.0.1:43123/callback";
+        using var app = new SampleApp();
+        await app.SeedUserAsync();
+        using var passkey = await TestPasskey.AddAsync(app);
+        using var browser = app.CreateBrowser();
+        using var client = CreateApiClient(app);
+        var verifier = Base64UrlEncode(RandomNumberGenerator.GetBytes(32));
+        var parameters = new Dictionary<string, string>
+        {
+            ["client_id"] = ClientId, ["response_type"] = "code", ["redirect_uri"] = redirectUri,
+            ["scope"] = "openid", ["state"] = "sample-state", ["code_challenge_method"] = "S256",
+            ["code_challenge"] = Base64UrlEncode(SHA256.HashData(Encoding.ASCII.GetBytes(verifier))),
+            ["acr_values"] = AccountSecurityAcr, ["max_age"] = "300"
+        };
+        using var authorize = await browser.GetAsync(QueryHelpers.AddQueryString("/connect/authorize",
+            parameters.Select(pair => KeyValuePair.Create(pair.Key, (string?)pair.Value))));
+        var loginPage = Redirect(authorize);
+        Assert.StartsWith("/Account/Login", loginPage);
+        using var signIn = await PasskeySignInAsync(browser, passkey, loginPage);
+        using var resumed = await browser.GetAsync(Redirect(signIn));
+
+        // The passkey sign-in satisfies the step-up, so the user only approves the app; there's no second verification.
+        var consentPage = Redirect(resumed);
+        Assert.StartsWith("/connect/consent?", consentPage);
+        using var consent = await browser.GetAsync(consentPage);
+        Assert.Contains("view your recent sign-in activity", await consent.Content.ReadAsStringAsync());
+        using var approved = await PostAsync(browser, "/connect/authorize",
+            [.. parameters.Select(pair => (pair.Key, pair.Value)), ("decision", "approve")]);
+        var code = QueryHelpers.ParseQuery(approved.Headers.Location!.Query)["code"].ToString();
+        var tokens = await OidcAsync(client, "/connect/token", HttpStatusCode.OK,
+            ("grant_type", "authorization_code"), ("code", code), ("redirect_uri", redirectUri),
+            ("client_id", ClientId), ("code_verifier", verifier));
+        Assert.NotEmpty(await GetHistoryAsync(client, tokens.GetProperty("access_token").GetString()!));
     }
 
     private const string ClientId = "auth-sample-cli";
@@ -985,7 +1139,7 @@ public sealed class StepUpTests
 
     // The RFC 9470 challenge a client sees when its token lacks a fresh step-up for the endpoint's policy.
     private static async Task AssertStepUpRequiredAsync(HttpClient client, string accessToken,
-        string path = "/api/auth/login-history", string acr = RecentSignInsAcr, HttpMethod? method = null)
+        string path = "/api/auth/login-history", string acr = AccountSecurityAcr, HttpMethod? method = null)
     {
         using var request = new HttpRequestMessage(method ?? HttpMethod.Get, path);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
@@ -1011,9 +1165,7 @@ public sealed class StepUpTests
         return document.RootElement.Clone();
     }
 
-    private const string RecentSignInsAcr = "urn:aspnetcore-auth-sample:step-up:recent-sign-ins";
-    private const string MfaManagementAcr = "urn:aspnetcore-auth-sample:step-up:mfa-management";
-    private const string CredentialsAcr = "urn:aspnetcore-auth-sample:step-up:credentials";
+    private const string AccountSecurityAcr = "urn:aspnetcore-auth-sample:step-up:account-security";
 
     private static string Base64UrlEncode(byte[] bytes) => WebEncoders.Base64UrlEncode(bytes);
 
@@ -1025,13 +1177,27 @@ public sealed class StepUpTests
         return new Uri(browser.BaseAddress!, WebUtility.HtmlDecode(link.Groups[1].Value));
     }
 
+    // Signs in, then lets the sign-in's own five-minute account security verification expire, so the test starts
+    // from a session that must step up.
     private static async Task<HttpClient> SignInAsync(SampleApp app)
     {
         var browser = app.CreateBrowser();
         await app.SeedUserAsync();
         using var login = await LoginAsync(browser);
         Assert.Equal("/", Redirect(login));
+        app.Clock.Advance(TimeSpan.FromMinutes(5));
         return browser;
+    }
+
+    private static async Task<HttpResponseMessage> PasskeySignInAsync(HttpClient browser, TestPasskey passkey,
+        string loginPage = "/Account/Login")
+    {
+        using var options = await PostAsync(browser, "/Account/PasskeyRequestOptions?username=" + Uri.EscapeDataString(Email));
+        Assert.Equal(HttpStatusCode.OK, options.StatusCode);
+        using var document = JsonDocument.Parse(await options.Content.ReadAsStringAsync());
+        Assert.Equal("required", document.RootElement.GetProperty("userVerification").GetString());
+        return await PostAsync(browser, loginPage, ("_handler", "login"),
+            ("Input.Passkey.CredentialJson", passkey.CreateAssertion(document.RootElement.GetProperty("challenge").GetString()!)));
     }
 
     private static Task<HttpResponseMessage> LoginAsync(HttpClient browser, string password = Password) =>
@@ -1058,6 +1224,56 @@ public sealed class StepUpTests
         Assert.Equal(HttpStatusCode.Redirect, response.StatusCode);
         var location = response.Headers.Location!;
         return location.IsAbsoluteUri ? location.PathAndQuery : location.OriginalString;
+    }
+
+    // A software passkey registered for the seeded user that produces user-verified assertions.
+    private sealed class TestPasskey : IDisposable
+    {
+        private readonly ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        private readonly byte[] credentialId = RandomNumberGenerator.GetBytes(32);
+        private byte signCount;
+
+        public static async Task<TestPasskey> AddAsync(SampleApp app)
+        {
+            var passkey = new TestPasskey();
+            var point = passkey.key.ExportParameters(false).Q;
+            // COSE EC2/ES256/P-256 public key.
+            byte[] publicKey = [0xa5, 1, 2, 3, 0x26, 0x20, 1, 0x21, 0x58, 0x20, .. point.X!,
+                0x22, 0x58, 0x20, .. point.Y!];
+            await using var scope = app.Services.CreateAsyncScope();
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var user = (await users.FindByEmailAsync(Email))!;
+            var stored = await users.AddOrUpdatePasskeyAsync(user, new UserPasskeyInfo(passkey.credentialId, publicKey,
+                DateTimeOffset.UtcNow, 0, null, true, false, false, [], []));
+            Assert.True(stored.Succeeded);
+            return passkey;
+        }
+
+        // Signs the challenge with user present and user verified flags and an increasing signature count.
+        public string CreateAssertion(string challenge, byte? count = null)
+        {
+            signCount = count ?? (byte)(signCount + 1);
+            var clientData = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                type = "webauthn.get", challenge, origin = "https://localhost"
+            });
+            byte[] authData = [.. SHA256.HashData(Encoding.UTF8.GetBytes("localhost")), 5, 0, 0, 0, signCount];
+            var signature = key.SignData([.. authData, .. SHA256.HashData(clientData)], HashAlgorithmName.SHA256,
+                DSASignatureFormat.Rfc3279DerSequence);
+            var encodedId = WebEncoders.Base64UrlEncode(credentialId);
+            return JsonSerializer.Serialize(new
+            {
+                id = encodedId, rawId = encodedId, type = "public-key", clientExtensionResults = new { },
+                response = new
+                {
+                    clientDataJSON = WebEncoders.Base64UrlEncode(clientData),
+                    authenticatorData = WebEncoders.Base64UrlEncode(authData),
+                    signature = WebEncoders.Base64UrlEncode(signature)
+                }
+            });
+        }
+
+        public void Dispose() => key.Dispose();
     }
 
     private sealed class SampleApp : WebApplicationFactory<Program>

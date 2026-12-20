@@ -15,6 +15,7 @@ namespace AspNetCoreAuthSample.Client;
 [JsonSerializable(typeof(TokenResponses.OidcToken))]
 [JsonSerializable(typeof(TokenResponses.OAuthError))]
 [JsonSerializable(typeof(DeviceCodeFlow.DeviceAuthorization))]
+[JsonSerializable(typeof(SampleClient.Hello))]
 [JsonSerializable(typeof(SampleClient.LoginHistoryEntry[]))]
 [JsonSerializable(typeof(SampleClient.MfaStatus))]
 [JsonSerializable(typeof(SampleClient.RecoveryCodes))]

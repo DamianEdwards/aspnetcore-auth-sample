@@ -6,8 +6,8 @@ using Spectre.Console;
 
 namespace AspNetCoreAuthSample.Client;
 
-// Account management commands. Each endpoint requires a freshness-based step-up, which SendAuthenticatedAsync
-// performs when the API asks for it. One verification covers further calls to the same policy for five minutes.
+// Account management commands. Each endpoint requires the freshness-based account security step-up, which
+// SendAuthenticatedAsync performs when the API asks for it. One verification covers further calls for five minutes.
 internal sealed partial class SampleClient
 {
     internal async Task ShowMfaStatusAsync(CancellationToken cancellationToken)
