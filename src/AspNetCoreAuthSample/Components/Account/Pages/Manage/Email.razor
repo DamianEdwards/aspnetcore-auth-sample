@@ -1,5 +1,5 @@
 ﻿@page "/Account/Manage/Email"
-@attribute [Microsoft.AspNetCore.Authorization.Authorize(Policy = StepUpAuthentication.Credentials)]
+@attribute [Microsoft.AspNetCore.Authorization.Authorize(Policy = StepUpAuthentication.AccountSecurity)]
 @attribute [StepUpDestination("email")]
 
 @using System.ComponentModel.DataAnnotations

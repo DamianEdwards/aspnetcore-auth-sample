@@ -1,5 +1,5 @@
 ﻿@page "/Account/Manage/TwoFactorAuthentication"
-@attribute [Microsoft.AspNetCore.Authorization.Authorize(Policy = StepUpAuthentication.MfaManagement)]
+@attribute [Microsoft.AspNetCore.Authorization.Authorize(Policy = StepUpAuthentication.AccountSecurity)]
 
 @using Microsoft.AspNetCore.Http.Features
 @using Microsoft.AspNetCore.Identity

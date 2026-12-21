@@ -77,7 +77,7 @@ internal static class IdentityComponentsEndpointRouteBuilderExtensions
                 DisplayName = userName
             });
             return TypedResults.Content(optionsJson, contentType: "application/json");
-        }).RequireAuthorization(StepUpAuthentication.Credentials);
+        }).RequireAuthorization(StepUpAuthentication.AccountSecurity);
 
         accountGroup.MapPost("/PasskeyRequestOptions", [RequireAntiforgeryToken] async (
             HttpContext context,
@@ -138,7 +138,7 @@ internal static class IdentityComponentsEndpointRouteBuilderExtensions
 
             var properties = signInManager.ConfigureExternalAuthenticationProperties(provider, redirectUrl, signInManager.UserManager.GetUserId(context.User));
             return TypedResults.Challenge(properties, [provider]);
-        }).RequireAuthorization(StepUpAuthentication.Credentials);
+        }).RequireAuthorization(StepUpAuthentication.AccountSecurity);
 
         var loggerFactory = endpoints.ServiceProvider.GetRequiredService<ILoggerFactory>();
         var downloadLogger = loggerFactory.CreateLogger("DownloadPersonalData");
@@ -178,12 +178,14 @@ internal static class IdentityComponentsEndpointRouteBuilderExtensions
                 personalData.Add($"{l.LoginProvider} external login provider key", l.ProviderKey);
             }
 
-            personalData.Add("Authenticator Key", (await userManager.GetAuthenticatorKeyAsync(user))!);
+            // The template also exported the authenticator key here. That key is a credential (anyone holding it can
+            // generate valid codes), not personal data, so it's left out.
             var fileBytes = JsonSerializer.SerializeToUtf8Bytes(personalData);
 
+            context.Response.Headers.CacheControl = "no-store";
             context.Response.Headers.TryAdd("Content-Disposition", "attachment; filename=PersonalData.json");
             return TypedResults.File(fileBytes, contentType: "application/json", fileDownloadName: "PersonalData.json");
-        });
+        }).RequireAuthorization(StepUpAuthentication.AccountSecurity);
 
         return accountGroup;
     }

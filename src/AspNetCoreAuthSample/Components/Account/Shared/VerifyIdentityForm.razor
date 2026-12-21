@@ -20,11 +20,11 @@
     }
     @if (AskForPassword || AskForAuthenticatorCode)
     {
-        <button type="submit" class="btn btn-primary">Verify</button>
+        <button type="submit" class="btn btn-primary">@SubmitLabel</button>
     }
     @if (OfferPasskey)
     {
-        <PasskeySubmit Operation="PasskeyOperation.VerifyCredentials" Name="Input.Passkey" class="btn btn-outline-primary">Verify with a passkey</PasskeySubmit>
+        <PasskeySubmit Operation="PasskeyOperation.VerifyCredentials" Name="Input.Passkey" class="btn btn-outline-primary">@($"{SubmitLabel} with a passkey")</PasskeySubmit>
     }
 </EditForm>
 @AlternativeMethod
@@ -32,6 +32,9 @@
 @code {
     [Parameter, EditorRequired]
     public string Description { get; set; } = "";
+
+    [Parameter]
+    public string SubmitLabel { get; set; } = "Verify";
 
     [Parameter]
     public bool AskForPassword { get; set; }

@@ -1,0 +1,90 @@
+@page "/connect/verify"
+@attribute [Microsoft.AspNetCore.Authorization.Authorize]
+
+@using Microsoft.AspNetCore.Authentication
+@using OpenIddict.Abstractions
+@using OpenIddict.Server.AspNetCore
+
+@inject IOpenIddictApplicationManager Applications
+@inject AspNetCoreAuthSample.Security.StepUpGrants Grants
+@inject AspNetCoreAuthSample.Security.OidcApprovals Approvals
+@inject Microsoft.AspNetCore.Identity.UserManager<AspNetCoreAuthSample.Data.ApplicationUser> UserManager
+@inject IdentityRedirectManager RedirectManager
+
+<PageTitle>Approve device sign-in</PageTitle>
+
+<h1>Approve device sign-in</h1>
+
+@if (Status == "approved")
+{
+    <p class="text-success" role="status">Sign-in approved. Return to your terminal.</p>
+}
+else if (Status == "denied")
+{
+    <p role="status">Sign-in denied. The device was not signed in.</p>
+}
+else if (clientName is not null)
+{
+    <p><strong>@clientName</strong> is requesting access to your account.</p>
+    @if (stepUp is { } purpose)
+    {
+        <p>It also asks to <strong>@AspNetCoreAuthSample.Security.OidcStepUp.DescribeAccess(purpose)</strong> for the next five minutes.</p>
+    }
+    <p>Confirm that this code matches the one shown on your device: <kbd>@UserCode</kbd></p>
+    <p class="text-danger">Approve only if you started this sign-in yourself. Never approve a code someone else sent you.</p>
+    <form method="post" action="connect/verify/decision">
+        <input type="hidden" name="user_code" value="@UserCode" />
+        <button type="submit" name="decision" value="approve" class="btn btn-primary">Approve</button>
+        <button type="submit" name="decision" value="deny" class="btn btn-secondary">Deny</button>
+    </form>
+}
+else
+{
+    @if (Status == "invalid" || !string.IsNullOrEmpty(UserCode))
+    {
+        <p class="text-danger" role="alert">The code is invalid or has expired. Start sign-in again on your device.</p>
+    }
+    <form method="get" action="connect/verify">
+        <div class="form-floating mb-3">
+            <input id="user-code" name="user_code" class="form-control" autocomplete="off" required placeholder="Code" />
+            <label for="user-code">Code shown on your device</label>
+        </div>
+        <button type="submit" class="btn btn-primary">Continue</button>
+    </form>
+}
+
+@code {
+    [CascadingParameter]
+    private HttpContext HttpContext { get; set; } = default!;
+
+    [SupplyParameterFromQuery]
+    private string? Status { get; set; }
+
+    [SupplyParameterFromQuery(Name = "user_code")]
+    private string? UserCode { get; set; }
+
+    private string? clientName;
+    private AspNetCoreAuthSample.Security.StepUpPurpose? stepUp;
+
+    protected override async Task OnInitializedAsync()
+    {
+        AspNetCoreAuthSample.Security.OidcAuthentication.SetApprovalPageHeaders(HttpContext.Response);
+        // OpenIddict validates the user_code query parameter before this page runs.
+        var result = await HttpContext.AuthenticateAsync(OpenIddictServerAspNetCoreDefaults.AuthenticationScheme);
+        if (result.Principal?.GetClaim(OpenIddictConstants.Claims.ClientId) is { Length: > 0 } clientId &&
+            await Applications.FindByClientIdAsync(clientId) is { } application)
+        {
+            clientName = await Applications.GetLocalizedDisplayNameAsync(application) ?? clientId;
+            stepUp = AspNetCoreAuthSample.Security.OidcStepUp.GetRequestedPurpose(result.Principal);
+
+            // A device that asked for step-up (acr_values) needs a fresh verification, so the user verifies and
+            // approves on one page instead of this one.
+            if (stepUp is { } purpose && await Grants.GetVerificationTimeAsync(HttpContext, purpose) is null &&
+                UserManager.GetUserId(HttpContext.User) is { } userId)
+            {
+                RedirectManager.RedirectTo(await AspNetCoreAuthSample.Security.OidcAuthentication.BeginDeviceApprovalAsync(
+                    HttpContext, Approvals, userId, new(clientName, purpose, UserCode ?? "")));
+            }
+        }
+    }
+}

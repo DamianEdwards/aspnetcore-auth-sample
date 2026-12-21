@@ -1,4 +1,5 @@
 ﻿@page "/Account/Manage/DeletePersonalData"
+@attribute [Microsoft.AspNetCore.Authorization.Authorize(Policy = StepUpAuthentication.AccountDeletion)]
 
 @using System.ComponentModel.DataAnnotations
 @using Microsoft.AspNetCore.Identity
@@ -7,6 +8,7 @@
 @inject UserManager<ApplicationUser> UserManager
 @inject SignInManager<ApplicationUser> SignInManager
 @inject IdentityRedirectManager RedirectManager
+@inject StepUpGrants Grants
 @inject ILogger<DeletePersonalData> Logger
 
 <PageTitle>Delete Personal Data</PageTitle>
@@ -19,22 +21,11 @@
     <p>
         <strong>Deleting this data will permanently remove your account, and this cannot be recovered.</strong>
     </p>
+    <p>Your verification authorizes one deletion attempt and expires after five minutes.</p>
 </div>
 
 <div>
     <EditForm Model="Input" FormName="delete-user" OnValidSubmit="OnValidSubmitAsync" method="post">
-        <DataAnnotationsValidator />
-        <div role="alert" aria-atomic="true">
-            <ValidationSummary class="text-danger" />
-        </div>
-        @if (requirePassword)
-        {
-            <div class="form-floating mb-3">
-                <InputText type="password" @bind-Value="Input.Password" id="Input.Password" class="form-control" autocomplete="current-password" aria-required="true" placeholder="Please enter your password." />
-                <label for="Input.Password" class="form-label">Password</label>
-                <ValidationMessage For="() => Input.Password" class="text-danger" />
-            </div>
-        }
         <button class="w-100 btn btn-lg btn-danger" type="submit">Delete data and close my account</button>
     </EditForm>
 </div>
@@ -42,7 +33,6 @@
 @code {
     private string? message;
     private ApplicationUser? user;
-    private bool requirePassword;
 
     [CascadingParameter]
     private HttpContext HttpContext { get; set; } = default!;
@@ -63,9 +53,7 @@
         if (user is null)
         {
             RedirectManager.RedirectTo("Account/InvalidUser");
-            return;
         }
-        requirePassword = await UserManager.HasPasswordAsync(user);
     }
 
     private async Task OnValidSubmitAsync()
@@ -76,9 +64,12 @@
             return;
         }
 
-        if (requirePassword && !await UserManager.CheckPasswordAsync(user, Input.Password))
+        // The operation-bound verification replaces the template's password check, so accounts without a password
+        // (passkey-only or external logins) also have to prove who they are. Claim it immediately before deleting.
+        if (!await Grants.IsAuthorizedAsync(HttpContext, StepUpPurpose.AccountDeletion, consume: true))
         {
-            message = "Error: Incorrect password.";
+            HttpContext.Response.StatusCode = StatusCodes.Status403Forbidden;
+            message = "Error: Verification has expired or already been used. Open the Personal data page to verify again.";
             return;
         }
 
@@ -96,9 +87,5 @@
         RedirectManager.RedirectToCurrentPage();
     }
 
-    private sealed class InputModel
-    {
-        [DataType(DataType.Password)]
-        public string Password { get; set; } = "";
-    }
+    private sealed class InputModel;
 }

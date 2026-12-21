@@ -1,5 +1,6 @@
 @page "/Account/Manage/RecentSignIns"
-@attribute [Microsoft.AspNetCore.Authorization.Authorize(Policy = StepUpAuthentication.RecentSignIns)]
+@attribute [Microsoft.AspNetCore.Authorization.Authorize(Policy = StepUpAuthentication.AccountSecurity)]
+@attribute [StepUpDestination("recent-sign-ins")]
 
 @using AspNetCoreAuthSample.Data
 @using Microsoft.AspNetCore.Identity
@@ -11,28 +12,38 @@
 <PageTitle>Recent sign-in activity</PageTitle>
 
 <h3>Recent sign-in activity</h3>
-<p>Up to 10 successful sign-ins over the past seven days. Activity is cleared when the sample restarts.</p>
+<p>Up to 50 sign-in attempts over the past 30 days, newest first, including failed and denied attempts. Attempts with an email address that has no account, and passkey attempts that fail verification, aren't shown.</p>
 @if (entries.Count == 0)
 {
     <p>No recent sign-ins recorded.</p>
 }
 else
 {
-    <ul>
-        @foreach (var entry in entries)
-        {
-            <li><time datetime="@entry.ToString("O")">@entry.ToString("yyyy-MM-dd HH:mm:ss") UTC</time></li>
-        }
-    </ul>
+    <table class="table">
+        <thead>
+            <tr><th scope="col">Time (UTC)</th><th scope="col">Result</th><th scope="col">Method</th><th scope="col">Client</th></tr>
+        </thead>
+        <tbody>
+            @foreach (var entry in entries)
+            {
+                <tr>
+                    <td><time datetime="@entry.Time.ToString("O")">@entry.Time.ToString("yyyy-MM-dd HH:mm:ss")</time></td>
+                    <td class="@(entry.Outcome == SignInOutcome.Succeeded ? null : "text-danger")">@SignInActivity.Describe(entry.Outcome)</td>
+                    <td>@SignInActivity.Describe(entry.Method)</td>
+                    <td>@entry.Client</td>
+                </tr>
+            }
+        </tbody>
+    </table>
 }
 
 @code {
     [CascadingParameter]
     private HttpContext HttpContext { get; set; } = default!;
 
-    private IReadOnlyList<DateTimeOffset> entries = [];
+    private IReadOnlyList<SignInActivityEntry> entries = [];
 
-    protected override void OnInitialized()
+    protected override async Task OnInitializedAsync()
     {
         if (UserManager.GetUserId(HttpContext.User) is not { } userId)
         {
@@ -40,6 +51,6 @@ else
             return;
         }
 
-        entries = Activity.GetRecent(userId);
+        entries = await Activity.GetRecentAsync(userId);
     }
 }

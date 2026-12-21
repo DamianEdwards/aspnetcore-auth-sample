@@ -5,6 +5,7 @@
 
 @inject UserManager<ApplicationUser> UserManager
 @inject IdentityRedirectManager RedirectManager
+@inject StepUpGrants Grants
 
 <PageTitle>Personal Data</PageTitle>
 
@@ -17,9 +18,19 @@
         <p>
             <strong>Deleting this data will permanently remove your account, and this cannot be recovered.</strong>
         </p>
-        <form action="Account/Manage/DownloadPersonalData" method="post">
-            <button class="btn btn-primary" type="submit">Download</button>
-        </form>
+        @* Downloading needs account security verification; deleting has its own one-time verification. *@
+        @if (canDownload)
+        {
+            <form action="Account/Manage/DownloadPersonalData" method="post">
+                <button class="btn btn-primary" type="submit">Download</button>
+            </form>
+        }
+        else
+        {
+            <p>
+                <a href="Account/Manage/StepUp/account-security?destination=personal-data" class="btn btn-primary">Verify to download</a>
+            </p>
+        }
         <p>
             <a href="Account/Manage/DeletePersonalData" class="btn btn-danger">Delete</a>
         </p>
@@ -28,6 +39,7 @@
 
 @code {
     private string? message;
+    private bool canDownload;
 
     [CascadingParameter]
     private HttpContext HttpContext { get; set; } = default!;
@@ -44,6 +56,8 @@
         if (user is null)
         {
             RedirectManager.RedirectTo("Account/InvalidUser");
+            return;
         }
+        canDownload = await Grants.IsAuthorizedAsync(HttpContext, StepUpPurpose.AccountSecurity);
     }
 }

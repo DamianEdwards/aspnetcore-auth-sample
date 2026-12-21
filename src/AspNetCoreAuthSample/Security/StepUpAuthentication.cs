@@ -9,10 +9,9 @@ namespace AspNetCoreAuthSample.Security;
 
 internal static class StepUpAuthentication
 {
-    internal const string MfaManagement = "FreshMfaManagement";
+    internal const string AccountSecurity = "FreshAccountSecurity";
     internal const string PasswordChange = "OperationBoundPasswordChange";
-    internal const string RecentSignIns = "FreshRecentSignIns";
-    internal const string Credentials = "FreshCredentialManagement";
+    internal const string AccountDeletion = "OperationBoundAccountDeletion";
     internal const string SessionIdKey = "step-up-session-id";
     internal static readonly object NewSessionId = new();
 
@@ -23,18 +22,16 @@ internal static class StepUpAuthentication
         services.AddScoped<StepUpGrants>();
         services.AddScoped<CredentialPasskeyVerification>();
         services.Configure<IdentityPasskeyOptions>(options => options.UserVerificationRequirement = "required");
-        services.AddSingleton<SignInActivity>();
+        services.AddScoped<SignInActivity>();
         services.AddScoped<IAuthorizationHandler, StepUpAuthorizationHandler>();
         services.AddSingleton<IAuthorizationMiddlewareResultHandler, StepUpAuthorizationResultHandler>();
         services.AddAuthorizationBuilder()
-            .AddPolicy(MfaManagement, policy => policy.RequireAuthenticatedUser()
-                .AddRequirements(new StepUpRequirement(StepUpPurpose.MfaManagement)))
+            .AddPolicy(AccountSecurity, policy => policy.RequireAuthenticatedUser()
+                .AddRequirements(new StepUpRequirement(StepUpPurpose.AccountSecurity)))
             .AddPolicy(PasswordChange, policy => policy.RequireAuthenticatedUser()
                 .AddRequirements(new StepUpRequirement(StepUpPurpose.PasswordChange)))
-            .AddPolicy(RecentSignIns, policy => policy.RequireAuthenticatedUser()
-                .AddRequirements(new StepUpRequirement(StepUpPurpose.RecentSignIns)))
-            .AddPolicy(Credentials, policy => policy.RequireAuthenticatedUser()
-                .AddRequirements(new StepUpRequirement(StepUpPurpose.Credentials)));
+            .AddPolicy(AccountDeletion, policy => policy.RequireAuthenticatedUser()
+                .AddRequirements(new StepUpRequirement(StepUpPurpose.AccountDeletion)));
 
         services.ConfigureApplicationCookie(options =>
         {
@@ -42,16 +39,9 @@ internal static class StepUpAuthentication
             {
                 // RefreshSignInAsync preserves ticket properties; a new login gets a new ID.
                 var sessionId = Guid.NewGuid().ToString("N");
-                if (context.Properties.Items.TryAdd(SessionIdKey, sessionId) &&
-                    context.Principal is { } principal)
+                if (context.Properties.Items.TryAdd(SessionIdKey, sessionId))
                 {
                     context.HttpContext.Items[NewSessionId] = sessionId;
-                    var services = context.HttpContext.RequestServices;
-                    var userId = services.GetRequiredService<UserManager<ApplicationUser>>().GetUserId(principal);
-                    if (userId is not null)
-                    {
-                        services.GetRequiredService<SignInActivity>().Record(userId);
-                    }
                 }
                 return Task.CompletedTask;
             };
@@ -61,11 +51,20 @@ internal static class StepUpAuthentication
 
 internal enum StepUpPurpose
 {
-    MfaManagement,
+    // Freshness-based: sign-in activity, two-factor settings, and sign-in credentials for five minutes.
+    AccountSecurity,
+    // Operation-bound: one password change.
     PasswordChange,
-    RecentSignIns,
-    Credentials,
-    AuthenticatorRecovery
+    AuthenticatorRecovery,
+    // Operation-bound: one account deletion.
+    AccountDeletion
+}
+
+internal static class StepUpPurposeExtensions
+{
+    // Operation-bound grants authorize one attempt, identified by the operation ID in the page URL.
+    internal static bool IsOperationBound(this StepUpPurpose purpose) =>
+        purpose is StepUpPurpose.PasswordChange or StepUpPurpose.AccountDeletion;
 }
 
 internal sealed class StepUpGrants(
@@ -74,7 +73,7 @@ internal sealed class StepUpGrants(
     SignInManager<ApplicationUser> signInManager,
     UserManager<ApplicationUser> userManager)
 {
-    private static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(5);
+    internal static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(5);
 
     internal async Task<Guid?> IssueAsync(HttpContext context, ApplicationUser verifiedUser, StepUpPurpose purpose)
     {
@@ -92,14 +91,23 @@ internal sealed class StepUpGrants(
             ? IssueAsync(sessionId, verifiedUser, StepUpPurpose.AuthenticatorRecovery)
             : throw new InvalidOperationException("Recovery sign-in did not create a new session.");
 
+    // A user-verified passkey sign-in is itself a fresh verification, so the new session gets the account security
+    // grant without verifying again (see AuditingSignInManager).
+    internal Task IssueFreshSignInAsync(HttpContext context, ApplicationUser verifiedUser) =>
+        context.Items[StepUpAuthentication.NewSessionId] is string sessionId
+            ? IssueAsync(sessionId, verifiedUser, StepUpPurpose.AccountSecurity)
+            : throw new InvalidOperationException("Sign-in did not create a new session.");
+
     private async Task<Guid?> IssueAsync(string sessionId, ApplicationUser verifiedUser, StepUpPurpose purpose)
     {
-        Guid? operationId = purpose == StepUpPurpose.PasswordChange ? Guid.NewGuid() : null;
+        Guid? operationId = purpose.IsOperationBound() ? Guid.NewGuid() : null;
+        var now = clock.GetUtcNow();
         var grant = new Grant(
             verifiedUser.Id,
             await userManager.GetSecurityStampAsync(verifiedUser),
             await userManager.GetTwoFactorEnabledAsync(verifiedUser),
-            clock.GetUtcNow() + Lifetime);
+            now,
+            now + Lifetime);
         cache.Set((sessionId, purpose, operationId), grant, Lifetime);
         return operationId;
     }
@@ -107,7 +115,7 @@ internal sealed class StepUpGrants(
     internal async Task<bool> IsAuthorizedAsync(HttpContext context, StepUpPurpose purpose, bool consume = false)
     {
         Guid? operationId = null;
-        if (purpose == StepUpPurpose.PasswordChange)
+        if (purpose.IsOperationBound())
         {
             if (!Guid.TryParseExact(context.Request.Query["operation"].ToString(), "N", out var parsed))
             {
@@ -116,11 +124,24 @@ internal sealed class StepUpGrants(
             operationId = parsed;
         }
 
+        return await GetValidGrantAsync(context, purpose, operationId) is { } grant &&
+            (consume ? grant.TryConsume() : !grant.IsConsumed);
+    }
+
+    // When the current browser session last verified for this purpose, if that verification still counts. Lets
+    // the authorization server tell a client how recently the user stepped up.
+    internal async Task<DateTimeOffset?> GetVerificationTimeAsync(HttpContext context, StepUpPurpose purpose) =>
+        purpose.IsOperationBound()
+            ? throw new ArgumentException("Operation-bound grants are claimed by their operation.", nameof(purpose))
+            : (await GetValidGrantAsync(context, purpose, operationId: null))?.IssuedAt;
+
+    private async Task<Grant?> GetValidGrantAsync(HttpContext context, StepUpPurpose purpose, Guid? operationId)
+    {
         var ticket = await context.AuthenticateAsync(IdentityConstants.ApplicationScheme);
         if (GetSessionId(ticket) is not { } sessionId ||
             !cache.TryGetValue((sessionId, purpose, operationId), out Grant? grant) || grant is null)
         {
-            return false;
+            return null;
         }
 
         var user = await signInManager.ValidateSecurityStampAsync(ticket.Principal);
@@ -130,16 +151,17 @@ internal sealed class StepUpGrants(
             (userManager.SupportsUserLockout && await userManager.IsLockedOutAsync(user)) ||
             clock.GetUtcNow() >= grant.ExpiresAt)
         {
-            return false;
+            return null;
         }
 
-        return consume ? grant.TryConsume() : !grant.IsConsumed;
+        return grant;
     }
 
     internal static string? GetSessionId(AuthenticateResult ticket) =>
         ticket.Properties?.GetString(StepUpAuthentication.SessionIdKey);
 
-    private sealed record Grant(string UserId, string SecurityStamp, bool TwoFactorEnabled, DateTimeOffset ExpiresAt)
+    private sealed record Grant(string UserId, string SecurityStamp, bool TwoFactorEnabled, DateTimeOffset IssuedAt,
+        DateTimeOffset ExpiresAt)
     {
         private int consumed;
         internal bool IsConsumed => Volatile.Read(ref consumed) != 0;
@@ -174,10 +196,10 @@ internal sealed class StepUpAuthorizationHandler(StepUpGrants grants)
         }
 
         resource.Response.Headers.CacheControl = "no-store";
-        // WebAuthn validates the Origin on the credential form POST. With
-        // no-referrer, Chromium sends Origin: null for that navigation.
-        resource.Response.Headers["Referrer-Policy"] =
-            requirement.Purpose == StepUpPurpose.Credentials ? "same-origin" : "no-referrer";
+        // Don't leak these URLs (which can carry operation IDs) to other sites. Use same-origin rather than
+        // no-referrer: with no-referrer, Chromium sends Origin: null on form POSTs, which fails the WebAuthn origin
+        // check. Blazor enhanced navigation keeps the first page's policy, so every protected page must use it.
+        resource.Response.Headers["Referrer-Policy"] = "same-origin";
         if (context.User.Identity?.IsAuthenticated == true &&
             await grants.IsAuthorizedAsync(resource, requirement.Purpose))
         {

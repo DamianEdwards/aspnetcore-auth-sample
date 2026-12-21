@@ -12,16 +12,21 @@ internal static class AccountStepUpChallenge
 {
     internal static string BuildUrl(HttpContext context, StepUpPurpose purpose)
     {
-        var segment = purpose switch
-        {
-            StepUpPurpose.MfaManagement => "mfa-management",
-            StepUpPurpose.PasswordChange => "password-change",
-            StepUpPurpose.RecentSignIns => "recent-sign-ins",
-            StepUpPurpose.Credentials => "credentials",
-            _ => throw new InvalidOperationException("Unknown step-up purpose.")
-        };
         var destination = context.GetEndpoint()?.Metadata.GetMetadata<StepUpDestinationAttribute>();
         var query = destination is null ? QueryString.Empty : QueryString.Create("destination", destination.Destination);
-        return UriHelper.BuildRelative(context.Request.PathBase, $"/Account/Manage/StepUp/{segment}", query);
+        return UriHelper.BuildRelative(context.Request.PathBase, GetPath(purpose), query);
     }
+
+    // Sends the user through step-up combined with approving a pending app sign-in (see OidcApprovals).
+    internal static string BuildUrl(HttpContext context, StepUpPurpose purpose, string approvalRequestId) =>
+        UriHelper.BuildRelative(context.Request.PathBase, GetPath(purpose),
+            QueryString.Create(OidcApprovals.RequestParameter, approvalRequestId));
+
+    private static string GetPath(StepUpPurpose purpose) => "/Account/Manage/StepUp/" + purpose switch
+    {
+        StepUpPurpose.AccountSecurity => "account-security",
+        StepUpPurpose.PasswordChange => "password-change",
+        StepUpPurpose.AccountDeletion => "account-deletion",
+        _ => throw new InvalidOperationException("Unknown step-up purpose.")
+    };
 }

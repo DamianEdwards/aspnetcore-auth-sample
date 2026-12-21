@@ -1,6 +1,7 @@
 <Solution>
   <Folder Name="/src/">
     <Project Path="src/AspNetCoreAuthSample/AspNetCoreAuthSample.csproj" />
+    <Project Path="src/AspNetCoreAuthSample.Client/AspNetCoreAuthSample.Client.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/AspNetCoreAuthSample.Tests/AspNetCoreAuthSample.Tests.csproj" />
