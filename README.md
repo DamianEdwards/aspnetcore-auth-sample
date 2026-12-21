@@ -2,6 +2,8 @@
 
 Practical examples of authentication and authorization in ASP.NET Core. The sample is a .NET 11 Blazor Web App based on the built-in **Individual Accounts** template. It uses ASP.NET Core Identity, SQLite, and server-rendered account pages. A [console client](#console-client) signs in to the same app with OpenID Connect flows through OpenIddict, or with Identity's built-in bearer tokens.
 
+Where the sample changes or works around ASP.NET Core, Identity, or template behavior, [Feedback for ASP.NET Core](docs/aspnetcore-feedback.md) records what we think should change upstream.
+
 ## Step-up authentication
 
 Signing in establishes a session. **Step-up authentication** asks for fresh proof before that session can access a sensitive resource or perform a sensitive action. The sample separates two decisions: which credentials the user must verify, and what that verification authorizes.
