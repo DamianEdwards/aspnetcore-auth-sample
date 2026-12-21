@@ -37,6 +37,9 @@ internal static class OidcAuthentication
                     .RequireProofKeyForCodeExchange()
                     .AllowDeviceAuthorizationFlow()
                     .AllowRefreshTokenFlow();
+                // Accept only S256 PKCE challenges. "plain" sends the verifier itself, so it adds nothing if the
+                // authorization request is observed (RFC 9700 §2.1.1).
+                options.Configure(server => server.CodeChallengeMethods.Remove(CodeChallengeMethods.Plain));
                 options.RegisterScopes(Scopes.OpenId, Scopes.Profile, Scopes.OfflineAccess);
                 OidcStepUp.CarryDeviceStepUpRequests(options);
 

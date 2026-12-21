@@ -81,6 +81,7 @@
     {
         _ when pendingSignIn is not null => "Verify your identity to approve this sign-in.",
         StepUpPurpose.PasswordChange => "Verify your identity to authorize one password change within five minutes.",
+        StepUpPurpose.AccountDeletion => "Verify your identity to authorize deleting your account within five minutes.",
         _ => "Verify your identity to view sign-in activity and manage two-factor authentication and sign-in " +
             "credentials for the next five minutes."
     };
@@ -92,6 +93,7 @@
         {
             "account-security" => StepUpPurpose.AccountSecurity,
             "password-change" => StepUpPurpose.PasswordChange,
+            "account-deletion" => StepUpPurpose.AccountDeletion,
             _ => null
         };
         if (requestedPurpose is not { } validPurpose)
@@ -101,7 +103,7 @@
             return;
         }
         purpose = validPurpose;
-        if (purpose == StepUpPurpose.PasswordChange)
+        if (purpose.IsOperationBound())
         {
             message = IdentityStatusMessage;
             IdentityStatusMessage = null;
@@ -213,7 +215,10 @@
         var operationId = await Grants.IssueAsync(HttpContext, user, purpose);
         if (operationId is { } id)
         {
-            RedirectManager.RedirectTo("Account/Manage/ChangePassword", new() { ["operation"] = id.ToString("N") });
+            RedirectManager.RedirectTo(purpose == StepUpPurpose.AccountDeletion
+                    ? "Account/Manage/DeletePersonalData"
+                    : "Account/Manage/ChangePassword",
+                new() { ["operation"] = id.ToString("N") });
             return;
         }
         if (pendingSignIn is not null)
@@ -229,6 +234,7 @@
             "email" => "Account/Manage/Email",
             "external" => "Account/Manage/ExternalLogins",
             "set-password" => "Account/Manage/SetPassword",
+            "personal-data" => "Account/Manage/PersonalData",
             "enroll-authenticator" => "Account/Manage/ReplaceAuthenticator",
             _ => "Account/Manage/TwoFactorAuthentication"
         });

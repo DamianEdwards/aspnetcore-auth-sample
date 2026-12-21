@@ -26,6 +26,7 @@ internal static class AccountStepUpChallenge
     {
         StepUpPurpose.AccountSecurity => "account-security",
         StepUpPurpose.PasswordChange => "password-change",
+        StepUpPurpose.AccountDeletion => "account-deletion",
         _ => throw new InvalidOperationException("Unknown step-up purpose.")
     };
 }

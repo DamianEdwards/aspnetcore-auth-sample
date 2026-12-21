@@ -11,6 +11,7 @@ internal static class StepUpAuthentication
 {
     internal const string AccountSecurity = "FreshAccountSecurity";
     internal const string PasswordChange = "OperationBoundPasswordChange";
+    internal const string AccountDeletion = "OperationBoundAccountDeletion";
     internal const string SessionIdKey = "step-up-session-id";
     internal static readonly object NewSessionId = new();
 
@@ -28,7 +29,9 @@ internal static class StepUpAuthentication
             .AddPolicy(AccountSecurity, policy => policy.RequireAuthenticatedUser()
                 .AddRequirements(new StepUpRequirement(StepUpPurpose.AccountSecurity)))
             .AddPolicy(PasswordChange, policy => policy.RequireAuthenticatedUser()
-                .AddRequirements(new StepUpRequirement(StepUpPurpose.PasswordChange)));
+                .AddRequirements(new StepUpRequirement(StepUpPurpose.PasswordChange)))
+            .AddPolicy(AccountDeletion, policy => policy.RequireAuthenticatedUser()
+                .AddRequirements(new StepUpRequirement(StepUpPurpose.AccountDeletion)));
 
         services.ConfigureApplicationCookie(options =>
         {
@@ -52,7 +55,16 @@ internal enum StepUpPurpose
     AccountSecurity,
     // Operation-bound: one password change.
     PasswordChange,
-    AuthenticatorRecovery
+    AuthenticatorRecovery,
+    // Operation-bound: one account deletion.
+    AccountDeletion
+}
+
+internal static class StepUpPurposeExtensions
+{
+    // Operation-bound grants authorize one attempt, identified by the operation ID in the page URL.
+    internal static bool IsOperationBound(this StepUpPurpose purpose) =>
+        purpose is StepUpPurpose.PasswordChange or StepUpPurpose.AccountDeletion;
 }
 
 internal sealed class StepUpGrants(
@@ -88,7 +100,7 @@ internal sealed class StepUpGrants(
 
     private async Task<Guid?> IssueAsync(string sessionId, ApplicationUser verifiedUser, StepUpPurpose purpose)
     {
-        Guid? operationId = purpose == StepUpPurpose.PasswordChange ? Guid.NewGuid() : null;
+        Guid? operationId = purpose.IsOperationBound() ? Guid.NewGuid() : null;
         var now = clock.GetUtcNow();
         var grant = new Grant(
             verifiedUser.Id,
@@ -103,7 +115,7 @@ internal sealed class StepUpGrants(
     internal async Task<bool> IsAuthorizedAsync(HttpContext context, StepUpPurpose purpose, bool consume = false)
     {
         Guid? operationId = null;
-        if (purpose == StepUpPurpose.PasswordChange)
+        if (purpose.IsOperationBound())
         {
             if (!Guid.TryParseExact(context.Request.Query["operation"].ToString(), "N", out var parsed))
             {
@@ -119,7 +131,7 @@ internal sealed class StepUpGrants(
     // When the current browser session last verified for this purpose, if that verification still counts. Lets
     // the authorization server tell a client how recently the user stepped up.
     internal async Task<DateTimeOffset?> GetVerificationTimeAsync(HttpContext context, StepUpPurpose purpose) =>
-        purpose == StepUpPurpose.PasswordChange
+        purpose.IsOperationBound()
             ? throw new ArgumentException("Operation-bound grants are claimed by their operation.", nameof(purpose))
             : (await GetValidGrantAsync(context, purpose, operationId: null))?.IssuedAt;
 

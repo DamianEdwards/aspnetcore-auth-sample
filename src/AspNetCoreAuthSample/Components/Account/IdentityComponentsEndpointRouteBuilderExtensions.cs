@@ -178,12 +178,14 @@ internal static class IdentityComponentsEndpointRouteBuilderExtensions
                 personalData.Add($"{l.LoginProvider} external login provider key", l.ProviderKey);
             }
 
-            personalData.Add("Authenticator Key", (await userManager.GetAuthenticatorKeyAsync(user))!);
+            // The template also exported the authenticator key here. That key is a credential (anyone holding it can
+            // generate valid codes), not personal data, so it's left out.
             var fileBytes = JsonSerializer.SerializeToUtf8Bytes(personalData);
 
+            context.Response.Headers.CacheControl = "no-store";
             context.Response.Headers.TryAdd("Content-Disposition", "attachment; filename=PersonalData.json");
             return TypedResults.File(fileBytes, contentType: "application/json", fileDownloadName: "PersonalData.json");
-        });
+        }).RequireAuthorization(StepUpAuthentication.AccountSecurity);
 
         return accountGroup;
     }

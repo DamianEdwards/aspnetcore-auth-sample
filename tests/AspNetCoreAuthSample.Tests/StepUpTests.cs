@@ -1060,6 +1060,100 @@ public sealed class StepUpTests
         Assert.NotEmpty(await GetHistoryAsync(client, tokens.GetProperty("access_token").GetString()!));
     }
 
+    [Fact]
+    public async Task PersonalDataDownloadRequiresVerificationAndOmitsTheAuthenticatorKey()
+    {
+        using var app = new SampleApp();
+        await app.SeedUserAsync();
+        string authenticatorKey;
+        await using (var scope = app.Services.CreateAsyncScope())
+        {
+            var users = scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>();
+            var user = (await users.FindByEmailAsync(Email))!;
+            Assert.True((await users.ResetAuthenticatorKeyAsync(user)).Succeeded);
+            authenticatorKey = (await users.GetAuthenticatorKeyAsync(user))!;
+        }
+        using var browser = app.CreateBrowser();
+        using var login = await LoginAsync(browser);
+        Assert.Equal("/", Redirect(login));
+        app.Clock.Advance(TimeSpan.FromMinutes(5));
+
+        using var page = await browser.GetAsync(Manage + "PersonalData");
+        Assert.Contains("Verify to download", await page.Content.ReadAsStringAsync());
+        using var blocked = await PostAsync(browser, Manage + "DownloadPersonalData");
+        Assert.Equal(HttpStatusCode.Forbidden, blocked.StatusCode);
+
+        using var verified = await PostAsync(browser, Manage + "StepUp/account-security?destination=personal-data",
+            ("_handler", "step-up"), ("Input.Password", Password));
+        Assert.Equal(Manage + "PersonalData", Redirect(verified));
+        using var download = await PostAsync(browser, Manage + "DownloadPersonalData");
+        Assert.Equal(HttpStatusCode.OK, download.StatusCode);
+        Assert.True(download.Headers.CacheControl?.NoStore);
+        var json = await download.Content.ReadAsStringAsync();
+        Assert.Contains(Email, json);
+        Assert.DoesNotContain(authenticatorKey, json);
+        Assert.DoesNotContain("Authenticator", json);
+    }
+
+    [Fact]
+    public async Task AccountDeletionRequiresItsOwnOneTimeVerification()
+    {
+        using var app = new SampleApp();
+        using var browser = await SignInAsync(app);
+        using var gated = await browser.GetAsync(Manage + "DeletePersonalData");
+        Assert.Equal(Manage + "StepUp/account-deletion", Redirect(gated));
+
+        // The account security grant doesn't cover deleting the account.
+        using var accountSecurity = await VerifyAsync(browser, "account-security");
+        using var stillGated = await browser.GetAsync(Manage + "DeletePersonalData");
+        Assert.Equal(Manage + "StepUp/account-deletion", Redirect(stillGated));
+        using var withoutGrant = await PostAsync(browser, Manage + "DeletePersonalData", ("_handler", "delete-user"));
+        Assert.Equal(HttpStatusCode.Forbidden, withoutGrant.StatusCode);
+
+        using var verification = await VerifyAsync(browser, "account-deletion");
+        var operation = Redirect(verification);
+        Assert.StartsWith(Manage + "DeletePersonalData?operation=", operation);
+        using var deleted = await PostAsync(browser, operation, ("_handler", "delete-user"));
+        Assert.Equal(HttpStatusCode.Redirect, deleted.StatusCode);
+        await using var scope = app.Services.CreateAsyncScope();
+        Assert.Null(await scope.ServiceProvider.GetRequiredService<UserManager<ApplicationUser>>().FindByEmailAsync(Email));
+    }
+
+    [Fact]
+    public async Task WebSignInCountsFailedPasswordsTowardLockout()
+    {
+        using var app = new SampleApp();
+        await app.SeedUserAsync();
+        using var browser = app.CreateBrowser();
+        for (var attempt = 0; attempt < 5; attempt++)
+        {
+            using var failed = await LoginAsync(browser, "Wrong-password-42!");
+        }
+        using var locked = await LoginAsync(browser);
+        Assert.Equal("/Account/Lockout", Redirect(locked));
+    }
+
+    [Fact]
+    public async Task AuthorizationRequestsMustUseS256Pkce()
+    {
+        using var app = new SampleApp();
+        using var browser = app.CreateBrowser();
+        using var discovery = await browser.GetAsync("/.well-known/openid-configuration");
+        using var document = JsonDocument.Parse(await discovery.Content.ReadAsStringAsync());
+        Assert.Equal(["S256"], document.RootElement.GetProperty("code_challenge_methods_supported")
+            .EnumerateArray().Select(method => method.GetString()));
+
+        using var plain = await browser.GetAsync(QueryHelpers.AddQueryString("/connect/authorize",
+            new Dictionary<string, string?>
+            {
+                ["client_id"] = ClientId, ["response_type"] = "code", ["redirect_uri"] = "http://127.0.0.1:43123/callback",
+                ["scope"] = "openid", ["state"] = "sample-state", ["code_challenge_method"] = "plain",
+                ["code_challenge"] = Base64UrlEncode(RandomNumberGenerator.GetBytes(32))
+            }));
+        Assert.Equal(HttpStatusCode.BadRequest, plain.StatusCode);
+        Assert.Contains("code_challenge_method", await plain.Content.ReadAsStringAsync());
+    }
+
     private const string ClientId = "auth-sample-cli";
 
     [Fact]
